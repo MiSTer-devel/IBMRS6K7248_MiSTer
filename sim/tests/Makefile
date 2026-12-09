@@ -5,7 +5,7 @@ LD      := powerpc-linux-gnu-ld
 OBJCOPY := powerpc-linux-gnu-objcopy
 NM      := powerpc-linux-gnu-nm
 
-all: le_test.rom le_test_dc.rom le_sled.rom le_fold.rom le_fdma.rom le_fdma_dc.rom
+all: le_test.rom le_test_dc.rom le_sled.rom le_fdma.rom le_fdma_dc.rom
 
 # the ARC diskette's switch (port 92, a sled into little-endian code in RAM), padded to 512 KB
 # (with clang-18 and llvm-objcopy-18 where binutils for PowerPC is missing: the code is position-free)
@@ -14,7 +14,8 @@ le_sled.rom: le_sled.S
 	python3 -I -c "import sys; b=open('le_sled.bin','rb').read(); open('$@','wb').write(b + b'\xff' * (0x80000 - len(b)))"
 
 # the NT kernel's phantom trap (2026-10-28): the kernel's own words run little-endian at their
-# own addresses, from a driver; clang-18 for both halves (powerpc and powerpcle)
+# own addresses, from a driver; clang-18 for both halves (powerpc and powerpcle). Not part of "all":
+# le_fold_kernel.inc, the kernel's words as .long lines, is Microsoft's code and not in this repository
 le_fold.rom: le_fold_be.S le_fold_le.S le_fold_kernel.inc
 	clang-18 --target=powerpc-unknown-linux-gnu -c -o le_fold_be.o le_fold_be.S && llvm-objcopy-18 -O binary -j .text le_fold_be.o le_fold_be.bin
 	clang-18 --target=powerpcle-unknown-linux-gnu -c -o le_fold_le.o le_fold_le.S && llvm-objcopy-18 -O binary -j .text le_fold_le.o le_fold_le.bin

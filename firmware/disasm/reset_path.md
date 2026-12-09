@@ -2,6 +2,8 @@
 
 Image: `firmware/images/7248_v1.12_P93H7075_fff00000_512k.bin`, mapped at 0xFFF00000.
 The code is big-endian.
+The listings and traces these notes were made from are not in this repository.
+
 Full listings:
 * `v1.12_rom_fff00000_fff18000.annotated.s` covers the ROM, both blocks up to the start of the LZW stream.
 * `v1.12_ram_image_00000000.annotated.s` covers the decompressed firmware as linked at RAM 0.

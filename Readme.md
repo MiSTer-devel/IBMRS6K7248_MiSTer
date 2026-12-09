@@ -15,16 +15,21 @@ firmware and can also act as its sibling, the IBM Power Series 850.
 
 ## Downloads
 
-Everything is in `releases/`:
+In `releases/`:
 
 | File | What it is |
 |---|---|
 | `IBMRS6K7248_<date>.rbf` | the core, CPU at 70 MHz. Use this one if unsure |
 | `IBMRS6K7248_90MHz_<date>.rbf` | the same core, CPU at 90 MHz (see below) |
-| `boot.rom` | the 7248's firmware, v1.12 |
 | `IBMRS6K7248_default.nvr` | an NVRAM file to start from: boot order floppy, CD, disk |
-| `7248_SMS_v1.07.img` | the SMS diskette (the firmware's setup menus) |
-| `7248_ARC_v2.11EC.img` | IBM's ARC boot diskette, needed for Windows NT |
+
+IBM's firmware and diskettes are not included here. The core needs the first; the others are optional:
+
+| File | What it is |
+|---|---|
+| `boot.rom` | the 7248's firmware, v1.12 (512 KB) |
+| `7248_SMS_v1.07.img` | the SMS 1.07 diskette (the firmware's setup menus) |
+| `7248_ARC_v2.11EC.img` | IBM's ARC 2.11 EC boot diskette (`rs6karc151.img`), needed for Windows NT |
 
 ## CPU speed
 
@@ -39,7 +44,7 @@ two cores:
 
 1. Copy one of the cores to `_Unstable/` (or `_Computer/`) on the SD card and rename it `IBMRS6K7248.rbf`.
    Main's support for the core goes by that name.
-2. Copy `boot.rom` to `games/IBMRS6K7248/`.
+2. Copy your `boot.rom` to `games/IBMRS6K7248/`.
 3. Put disk images, CD images, diskettes and NVRAM files in `games/IBMRS6K7248/`.
 4. Set Memory to 112 MB (needs a 128 MB SDRAM module; less works too, AIX needs 32 MB or more).
 

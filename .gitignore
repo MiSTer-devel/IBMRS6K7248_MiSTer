@@ -90,3 +90,11 @@ sim/floppy/build/
 sim/floppy/build.log
 sim/s3video/build/
 sim/s3video/build.log
+
+# IBM's firmware and diskettes, listings made from them, and NT kernel code: not distributed here
+/releases/*.rom
+/releases/*.img
+/firmware/images/
+/firmware/disasm/*
+!/firmware/disasm/reset_path.md
+/sim/tests/le_fold_kernel.inc
