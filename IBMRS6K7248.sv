@@ -6,8 +6,8 @@
 //
 //  Clocks from one 1200.0 MHz VCO PLL (rtl/pll.v):
 //    clk_bus   60.0 MHz   planar peripherals, SCSI target, OPL2, invariant 16.67 MHz timebase
-//    clk_cpu  109.1 MHz   CPU core (default C1=11; live AN-661 pll_cfg 66.7..133.3 MHz)
-//    clk_mem  100.0 MHz   SDRAM controller, hps_io, ROM upload, S3 video scanout
+//    clk_cpu   80.0 MHz   CPU & 128 KB L2 cache (default C1=15 on legacy 604, C1=11 109.1 MHz on V2; live AN-661 66.7..133.3 MHz)
+//    clk_mem  100.0 MHz   4-port HPS DDR3 arbiter (up to 192 MB RAM + ROM + S3 VRAM + PCnet), hps_io, S3 video scanout
 //
 //  The picture is the S3 Vision864's (IBMRS6K7248_s3video: its VRAM in the
 //  HPS's DDR3); the firmware's serial console is COM1, the MiSTer's UART.
@@ -33,10 +33,18 @@ module emu
 	`include "sys/emu_ports.vh"
 );
 
+`ifdef IBMRS6K7248_PPC604_V2
+localparam bit USE_PPC604_V2 = 1'b1;
+`else
+localparam bit USE_PPC604_V2 = 1'b0;
+`endif
+
 `ifdef IBMRS6K7248_CPU133
 localparam int CPU_DIV = 9;                 // 133.33 MHz
 `elsif IBMRS6K7248_CPU120
 localparam int CPU_DIV = 10;                // 120.00 MHz
+`elsif IBMRS6K7248_CPU109
+localparam int CPU_DIV = 11;                // 109.09 MHz
 `elsif IBMRS6K7248_CPU100
 localparam int CPU_DIV = 12;                // 100.00 MHz
 `elsif IBMRS6K7248_CPU80
@@ -44,7 +52,7 @@ localparam int CPU_DIV = 15;                // 80.00 MHz
 `elsif IBMRS6K7248_CPU67
 localparam int CPU_DIV = 18;                // 66.67 MHz
 `else
-localparam int CPU_DIV = 11;                // 109.09 MHz compile default (distinct from C2=12 clk_mem)
+localparam int CPU_DIV = USE_PPC604_V2 ? 11 : 15; // 80.00 MHz default for legacy DSPPC604; 109.09 MHz for V2
 `endif
 localparam int BUS_HZ  = 60_000_000;        // fixed 60.0 MHz Carolina planar bus clock
 localparam int TB_HZ   = 16_666_667;        // 604 timebase: 1/4 of 66.67 MHz bus
@@ -53,6 +61,7 @@ localparam int TB_HZ   = 16_666_667;        // 604 timebase: 1/4 of 66.67 MHz bu
 
 assign ADC_BUS  = 'Z;
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
+assign {SDRAM_DQ, SDRAM_A, SDRAM_BA, SDRAM_CLK, SDRAM_CKE, SDRAM_DQML, SDRAM_DQMH, SDRAM_nWE, SDRAM_nCAS, SDRAM_nRAS, SDRAM_nCS} = 'Z;
 
 assign VGA_SL = 0;
 assign VGA_F1 = 0;
@@ -115,9 +124,8 @@ localparam CONF_STR = {
 	"SC4,IMGIMAVFD,Floppy;",
 	"F1,ROMBINIMG,Load ROM;",
 	"-;",
-	// the RAM as the board's SIMM pairs, beside the ROM (the SDRAM's top 4 MB); a size the
-	// SDRAM cannot hold gives the most it can (24, 56 or 112 MB). 32 MB first: AIX's least
-	"O[3:1],Memory,32MB,48MB,56MB,64MB,96MB,112MB,16MB,24MB;",
+	// Main RAM in HPS DDR3 (0x3000_0000..0x3FFF_FFFF): Carolina SIMM pairs up to 192 MB on every MiSTer
+	"O[3:1],Memory,64MB,128MB,192MB,32MB,48MB,96MB,160MB,16MB;",
 	// the Main's Ethernet bridge reads it itself (support/ibmrs6k: "[8:6]"), so it acts at once
 	"O[8:6],Network interface,eth0,None,eth1,macvlan,tap0;",
 	"-;",
@@ -143,8 +151,12 @@ localparam CONF_STR = {
 	"P5SC3,NVR,NVRAM image;",
 	// Planar ID (port 0852): 0=7248-100 (0xF5), 1=Power Series 850 (0xF1), 2=7248-120 (0xF4), 3=7248-133 (0xF6)
 	"P5O[17:16],Model,7248-100,Power Series 850,7248-120,7248-133;",
-	// Live AN-661 pll_cfg C1 speed selection (acts immediately without reset)
-	"P5O[20:18],CPU Speed,109.1MHz,120MHz,133.3MHz,100MHz,80MHz,66.7MHz;",
+	// Live AN-661 pll_cfg C1 speed selection (ordered ascending so Enter steps safely on hardware)
+`ifdef IBMRS6K7248_PPC604_V2
+	"P5O[20:18],CPU Speed,109.1MHz,120MHz,133.3MHz,66.7MHz,80MHz,100MHz;",
+`else
+	"P5O[20:18],CPU Speed,80MHz,100MHz,109.1MHz,120MHz,133.3MHz,66.7MHz;",
+`endif
 
 	"v,0;",
 	"V,v",`BUILD_DATE
@@ -176,12 +188,39 @@ wire  [5:0] mgmt_address;
 wire [31:0] mgmt_writedata;
 wire        pll_pause_req, pll_pause_ack;
 
+// Map ascending OSD CPU Speed menu choice onto IBMRS6K7248_pll_ctrl speed_sel encoding:
+//   pll_ctrl: 0=109.1MHz(11), 1=120MHz(10), 2=133.3MHz(9), 3=100MHz(12), 4=80MHz(15), 5=66.7MHz(18)
+reg [2:0] pll_speed_sel;
+always @(*) begin
+	if (USE_PPC604_V2) begin
+		case (status[20:18])
+			3'd0:    pll_speed_sel = 3'd0; // 109.1 MHz
+			3'd1:    pll_speed_sel = 3'd1; // 120.0 MHz
+			3'd2:    pll_speed_sel = 3'd2; // 133.3 MHz
+			3'd3:    pll_speed_sel = 3'd5; // 66.7 MHz
+			3'd4:    pll_speed_sel = 3'd4; // 80.0 MHz
+			3'd5:    pll_speed_sel = 3'd3; // 100.0 MHz
+			default: pll_speed_sel = 3'd0;
+		endcase
+	end else begin
+		case (status[20:18])
+			3'd0:    pll_speed_sel = 3'd4; // 80.0 MHz
+			3'd1:    pll_speed_sel = 3'd3; // 100.0 MHz
+			3'd2:    pll_speed_sel = 3'd0; // 109.1 MHz
+			3'd3:    pll_speed_sel = 3'd1; // 120.0 MHz
+			3'd4:    pll_speed_sel = 3'd2; // 133.3 MHz
+			3'd5:    pll_speed_sel = 3'd5; // 66.7 MHz
+			default: pll_speed_sel = 3'd4;
+		endcase
+	end
+end
+
 IBMRS6K7248_pll_ctrl #(.INIT_DIV(CPU_DIV)) pll_ctrl
 (
 	.mgmt_clk(CLK_50M),
 	.mgmt_reset(pll_ctrl_rst),
 	.pll_locked(pll_locked),
-	.speed_sel(status[20:18]),
+	.speed_sel(pll_speed_sel),
 	.pause_req(pll_pause_req),
 	.pause_ack(pll_pause_ack),
 	.busy(),
@@ -235,8 +274,7 @@ wire [15:0] joystick_l_analog_0, joystick_l_analog_1;
 wire [10:0] ps2_key;                  // {toggle, pressed, extended, set 2 code}, from the Main
 wire [10:0] ps2_key_m;                // ... to the machine: Swap Alt/Win keys applied
 wire [24:0] ps2_mouse;
-wire [64:0] rtc;                      // BCD: seconds, minutes, hours, date, month, year, weekday; [64] toggles                 // the Main's SDRAM board: [15] known, [1:0] 1 32 MB, 2 64 MB, 3 128 MB
-reg   [1:0] sdram_mod = 2'd1;         // the board the ROM went into (an unknown one taken as 32 MB)
+wire [64:0] rtc;                      // BCD: seconds, minutes, hours, date, month, year, weekday; [64] toggles
 
 // hps_io's block devices (8-bit, 512-byte blocks): 0-2 the SCSI devices' images, 3 the NVRAM file, 4 the floppy
 wire  [4:0] img_mounted;
@@ -324,55 +362,47 @@ end
 
 ///////////////////////   OPTIONS, ROM AND RESET (memory clock)   ///////////////////////////////
 
-// the RAM: the OSD's size (taken at reset below: simm_cfg) as SIMM pairs (3 bits a pair, pair 0 lowest: 1 8 MB, 2 16, 3 32,
-// 4 64; IBMRS6K7248_machine), no more than the SDRAM holds beside the ROM: 24 MB on a
-// 32 MB board, 56 on a 64 MB one, 112 on a 128 MB one
-localparam [8:0] SIMM_16 = 9'o002, SIMM_24 = 9'o012, SIMM_32 = 9'o003, SIMM_48 = 9'o023,
-                 SIMM_56 = 9'o123, SIMM_64 = 9'o004, SIMM_96 = 9'o034, SIMM_112 = 9'o234;
-wire [8:0] simm_max = sdram_mod == 2'd3 ? SIMM_112 : sdram_mod == 2'd2 ? SIMM_56 : SIMM_24;
-wire [1:0] mod_rank = sdram_mod == 2'd3 ? 2'd2 : sdram_mod == 2'd2 ? 2'd1 : 2'd0;
-reg  [8:0] simm_sel;
-reg  [1:0] sel_rank;                       // the smallest board the choice fits
-always @(*) begin
+// Main RAM SIMM pairs in HPS DDR3 (3 bits per pair, pair 0 lowest: 1=8MB, 2=16MB, 3=32MB, 4=64MB)
+localparam [8:0] SIMM_16  = 9'o002, SIMM_32  = 9'o003, SIMM_48  = 9'o023, SIMM_64  = 9'o004,
+                 SIMM_96  = 9'o034, SIMM_128 = 9'o044, SIMM_160 = 9'o344, SIMM_192 = 9'o444;
+reg [8:0] simm_opt;
+always @(posedge clk_mem) begin
 	case (status[3:1])
-		3'd0:    begin simm_sel = SIMM_32;  sel_rank = 2'd1; end
-		3'd1:    begin simm_sel = SIMM_48;  sel_rank = 2'd1; end
-		3'd2:    begin simm_sel = SIMM_56;  sel_rank = 2'd1; end
-		3'd3:    begin simm_sel = SIMM_64;  sel_rank = 2'd2; end
-		3'd4:    begin simm_sel = SIMM_96;  sel_rank = 2'd2; end
-		3'd5:    begin simm_sel = SIMM_112; sel_rank = 2'd2; end
-		3'd6:    begin simm_sel = SIMM_16;  sel_rank = 2'd0; end
-		default: begin simm_sel = SIMM_24;  sel_rank = 2'd0; end
+		3'd0:    simm_opt <= SIMM_64;
+		3'd1:    simm_opt <= SIMM_128;
+		3'd2:    simm_opt <= SIMM_192;
+		3'd3:    simm_opt <= SIMM_32;
+		3'd4:    simm_opt <= SIMM_48;
+		3'd5:    simm_opt <= SIMM_96;
+		3'd6:    simm_opt <= SIMM_160;
+		default: simm_opt <= SIMM_16;
 	endcase
 end
-reg [8:0] simm_opt;
-always @(posedge clk_mem) simm_opt <= sel_rank > mod_rank ? simm_max : simm_sel;
 
-// the ROM upload: index 0 a boot.rom loaded at start, index 1 from the OSD; into the
-// board's top 4 MB. Its length decides the second socket: with 512 KB, FFF80000-FFFFFFFF reads empty.
+// System ROM upload into HPS DDR3 0x2440_0000 (29'h0488_0000): index 0 autoloads boot.rom, index 1 from OSD.
+// A 16-clock memory-reset pulse precedes live OSD ROM reloads so any in-flight DDR3 burst drains before upload.
 wire rom_index = ioctl_index[7:0] == 8'd0 || ioctl_index[7:0] == 8'd1;
 wire rom_wr    = ioctl_download & rom_index & ioctl_wr;
 reg  rom_loaded = 0, dl_q = 0, rom_dl = 0;
 reg  rom_big = 0;                           // a byte beyond 512 KB came
-wire [4:0] rom_at = {sdram_mod == 2'd3, sdram_mod[1], 3'b111};   // 4 MB units: 7, 15 or 31
+reg  [3:0] rom_rst_cnt = 4'd0;
 always @(posedge clk_mem) begin
 	dl_q <= ioctl_download;
+	if (rom_rst_cnt != 4'd0) rom_rst_cnt <= rom_rst_cnt - 4'd1;
 	if (ioctl_download & ~dl_q & rom_index) begin
-		rom_dl     <= 1;
-		rom_loaded <= 0;
-		rom_big    <= 0;
-		sdram_mod  <= (sdram_sz[15] && sdram_sz[1:0] != 2'd0) ? sdram_sz[1:0] : 2'd1;
+		rom_dl      <= 1;
+		rom_loaded  <= 0;
+		rom_big     <= 0;
+		rom_rst_cnt <= 4'hF;
 	end
 	if (rom_wr && ioctl_addr[26:19] != 8'd0) rom_big <= 1;
 	if (~ioctl_download & dl_q & rom_dl) begin rom_dl <= 0; rom_loaded <= 1; end
 end
-wire sd_up_busy;
-assign ioctl_wait = sd_up_busy;
+wire rom_up_busy;
+assign ioctl_wait = rom_up_busy | (rom_rst_cnt != 4'd0);
 
 reg  [1:0] locked_m = 0;
 always @(posedge clk_mem) locked_m <= {locked_m[0], pll_locked};
-wire sdram_init = ~locked_m[1];
-wire sdram_ready;
 
 reg  [2:0] reset_in;
 // 8042 reset line (pulse in clk_bus) held for 256 bus clocks then synced to clk_mem
@@ -387,7 +417,11 @@ always @(posedge clk_mem) kbc_rst_s <= {kbc_rst_s[0], kbc_rst_hold != 0};
 always @(posedge clk_mem) reset_in <= {reset_in[1:0], RESET | status[0] | buttons[1] | kbc_rst_s[1]};
 
 reg cpu_reset_m = 1;
-always @(posedge clk_mem) cpu_reset_m <= reset_in[2] | ~sdram_ready | rom_dl | ~rom_loaded;
+reg mem_reset_m = 1;
+always @(posedge clk_mem) begin
+	cpu_reset_m <= reset_in[2] | ~locked_m[1] | rom_dl | ~rom_loaded;
+	mem_reset_m <= ~locked_m[1] | (reset_in[2] & ~rom_dl) | (rom_rst_cnt != 4'd0);
+end
 
 // the settings the machine runs with: the OSD's, taken while the machine is in reset (Apply and
 // reset, the board's reset, a core load, a ROM load). "Changes pending" while an OSD setting differs:
@@ -423,15 +457,12 @@ wire cpu_reset = cpu_reset_s[2];
 
 reg [2:0] bus_reset_s = 3'b111;
 reg [8:0] simm_b [2];
-reg [4:0] rom_at_b [2];
 reg [1:0] rom_512k_b;
 reg [7:0] planar_b [2];
 always @(posedge clk_bus) begin
 	bus_reset_s <= {bus_reset_s[1:0], cpu_reset_m};
 	simm_b[0]   <= simm_cfg;
 	simm_b[1]   <= simm_b[0];
-	rom_at_b[0] <= rom_at;
-	rom_at_b[1] <= rom_at_b[0];
 	rom_512k_b  <= {rom_512k_b[0], rom_512k};
 	planar_b[0] <= planar;
 	planar_b[1] <= planar_b[0];
@@ -448,10 +479,6 @@ end
 
 ///////////////////////   THE MACHINE   ///////////////////////////////
 
-wire         b_req, b_we, b_line, b_ack;
-wire [31:2]  b_addr;
-wire  [3:0]  b_be;
-wire [255:0] b_wdata, b_rdata;
 wire         trace_valid, trace_last;
 wire        com1_txd;
 wire         vid_ce, vid_hs, vid_vs, vid_hblank, vid_vblank;
@@ -468,13 +495,16 @@ IBMRS6K7248_system #(.BUS_HZ(BUS_HZ), .TB_HZ(TB_HZ)) system
 	.pll_pause_ack(pll_pause_ack),
 	.reset_pc(32'hFFF00100),
 	.simm_cfg(simm_b[1]),
-	.rom_at(rom_at_b[1]),
 	.rom_512k(rom_512k_b[1]),
 	.planar_id(planar_b[1]),
 
 	.clk_b(clk_mem),
 	.reset_b(cpu_reset_m),
-	.b_req, .b_we, .b_line, .b_addr, .b_be, .b_wdata, .b_ack, .b_rdata,
+	.reset_mem(mem_reset_m),
+	.up_wr(rom_wr & (rom_rst_cnt == 4'd0)),
+	.up_addr(ioctl_addr),
+	.up_data(ioctl_dout),
+	.up_busy(rom_up_busy),
 
 	.ps2_key(ps2_key_m), .ps2_mouse,
 	.rtc_set(rtc_set_b),
@@ -556,58 +586,6 @@ IBMRS6K7248_nvsave nvsave (
 	.sd_lba(sd_lba[3]), .sd_blk_cnt(sd_blk_cnt[3]), .sd_rd(sd_rd[3]), .sd_wr(sd_wr[3]), .sd_ack(sd_ack[3]),
 	.sd_buff_addr, .sd_buff_dout, .sd_buff_wr, .sd_buff_din(sd_buff_din[3]),
 	.m_addr(nv_m_addr), .m_we(nv_m_we), .m_wdata(nv_m_wdata), .m_q(nv_m_q), .m_ok(nv_m_ok), .wr_seq(nv_wr_seq)
-);
-
-///////////////////////   SDRAM   ///////////////////////////////
-
-wire [15:0] sd_dq_out;
-wire        sd_dq_oe;
-assign SDRAM_DQ = sd_dq_oe ? sd_dq_out : 16'hZZZZ;
-
-IBMRS6K7248_sdram #(.CLK_MHZ(100)) sdram
-(
-	.clk(clk_mem),
-	.init(sdram_init),
-	.ready(sdram_ready),
-
-	.req(b_req), .we(b_we), .line(b_line), .addr(b_addr[26:2]), .be(b_be), .wdata(b_wdata),
-	.ack(b_ack), .rdata(b_rdata),
-
-	.up_wr(rom_wr),
-	.up_addr({rom_at, ioctl_addr[21:0]}),    // the board's top 4 MB
-	.up_data(ioctl_dout),
-	.up_busy(sd_up_busy),
-
-	.SDRAM_A, .SDRAM_BA, .SDRAM_nCS, .SDRAM_nRAS, .SDRAM_nCAS, .SDRAM_nWE,
-	.SDRAM_DQML, .SDRAM_DQMH, .SDRAM_CKE,
-	.dq_out(sd_dq_out), .dq_oe(sd_dq_oe), .dq_in(SDRAM_DQ)
-);
-
-// SDRAM_CLK is the memory clock inverted, from a DDR output register, as in
-// Sorgelig's sdram.sv
-altddio_out
-#(
-	.extend_oe_disable("OFF"),
-	.intended_device_family("Cyclone V"),
-	.invert_output("OFF"),
-	.lpm_hint("UNUSED"),
-	.lpm_type("altddio_out"),
-	.oe_reg("UNREGISTERED"),
-	.power_up_high("OFF"),
-	.width(1)
-)
-sdramclk_ddr
-(
-	.datain_h(1'b0),
-	.datain_l(1'b1),
-	.outclock(clk_mem),
-	.dataout(SDRAM_CLK),
-	.aclr(1'b0),
-	.aset(1'b0),
-	.oe(1'b1),
-	.outclocken(1'b1),
-	.sclr(1'b0),
-	.sset(1'b0)
 );
 
 ///////////////////////   THE SERIAL PORT   ///////////////////////////////
