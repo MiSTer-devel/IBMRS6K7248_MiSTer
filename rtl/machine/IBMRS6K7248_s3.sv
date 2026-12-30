@@ -107,6 +107,8 @@ logic [15:0] pci_cmd;
 logic [7:0]  pci_int_line;
 logic [31:15] rom_base;                  // PCI 30: the BIOS ROM base the 864 has (32 KB, as 86Box's S3); no ROM behind it here
 logic        rom_en;
+logic [7:0]  cr [128];              // (the ones the logic reads stay registers; the rest are only read back:)
+logic        ge_busy, pt_ready;
 always_ff @(posedge clk) begin
 	if (cfg_sel & cfg_we) begin
 		if (cfg_reg == 6'h01) begin
@@ -142,7 +144,6 @@ wire mem_on = pci_cmd[1];
 logic [7:0] misc;                   // 3C2 / 3CC
 logic [7:0] sr [32];
 logic [4:0] sr_idx;
-logic [7:0] cr [128];               // (the ones the logic reads stay registers; the rest are only read back:)
 logic [7:0] cr_rb [128];            // every CR's value for reads, in block RAM
 logic [7:0] sr_rb [32];             // ... and every SR's
 logic [7:0] cr_q, sr_q;             // the CR at cr_idx, the SR at sr_idx (a clock after either changes)
@@ -408,7 +409,6 @@ end
 
 // ---- the graphics engine, and VRAM shared by it and the CPU's frame buffer accesses ----------
 wire        ge_reg_b = bp[15] && bp[15:10] <= 6'h2F && (bp[9:0] == 10'h2E8 || bp[9:0] == 10'h2E9);
-logic       ge_busy, pt_ready;
 logic       l_req, l_we, l_ack;
 logic [20:2] l_addr;
 logic [3:0] l_be;
