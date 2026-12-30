@@ -2163,13 +2163,10 @@ always_ff @(posedge clk) begin
 		sb_or_ptw_busy_q    <= ~dc_sb_drain_empty | mmu_ptw_busy;
 		tlbsync_done_q      <= mmu_tlbsync_done;
 
-		if (wb_gpr_stall) begin
-			wr_phase2_q      <= 1'b1;
-			wr_phase2_rd_q   <= wr_q.gpr_rd1;
-			wr_phase2_data_q <= wr_q.gpr_wdata1;
-		end else begin
-			wr_phase2_q      <= 1'b0;
-		end
+		// Unconditional capture of wr_phase2 payload (only read when wr_phase2_q==1 -> zero wb_gpr_stall ENA!)
+		wr_phase2_q      <= wb_gpr_stall;
+		wr_phase2_rd_q   <= wr_q.gpr_rd1;
+		wr_phase2_data_q <= wr_q.gpr_wdata1;
 
 		// Registered non-speculative WB -> IF1 Branch Predictor Update (cycle-locked with flush_q!)
 		br_upd_q.valid      <= wb_spr_v_live_w;
@@ -2355,49 +2352,42 @@ always_ff @(posedge clk) begin
 				d2_ffwd_v     <= 1'b0;
 			end
 
-			// EX -> D1 advance (0 LUTs after u_alu_rot: d1_alu_res_q & d1_alu_cr_q capture directly!)
-			if (ex_can_leave) begin
+			// EX -> D1 advance: payload & masks load on pure-FF d1_fast_free (ZERO dc_ex_ready / dc_d2_resp_valid!)
+			// Only 3 single-bit valid flags (d1_q.valid, d1_fwd_v, d1_ffwd_v) check ex_can_leave / d1_advance.
+			if (d1_fast_free) begin
 				d1_q             <= ex_out_pkt;
 				d1_alu_res_q     <= alu_result;
 				d1_alu_cr_q      <= alu_cr_out;
 				d1_use_alu_res_q <= ex_q.is_alu & ~ex_q.is_mem;
 				d1_use_alu_cr_q  <= ex_q.is_alu;
-				d1_ld_gmask_q    <= ex_ld_gmask_q;
-				d1_ld_fmask_q    <= ex_ld_fmask_q;
+				d1_ld_gmask_q    <= ex_q.valid ? ex_ld_gmask_q : 33'd0;
+				d1_ld_fmask_q    <= ex_q.valid ? ex_ld_fmask_q : 32'd0;
 				// Single-port pre-muxed GPR forwarding register for D1 (rd or upd_ra, never both)
 				if (ex_out_pkt.rd_we & ~ex_out_pkt.rd_is_fp & ~ex_out_pkt.is_mem_rd & ~ex_out_pkt.is_sys_rd) begin
-					d1_fwd_v         <= 1'b1;
 					d1_fwd_idx       <= ex_out_pkt.rd;
 					d1_fwd_data      <= ex_non_alu_gpr_w;
 					d1_fwd_use_alu_q <= ex_q.is_alu & ~ex_q.is_mem;
-				end else if (ex_out_pkt.upd_we) begin
-					d1_fwd_v         <= 1'b1;
+				end else begin
 					d1_fwd_idx       <= ex_out_pkt.upd_ra;
 					d1_fwd_data      <= ex_q.ea_raw;
 					d1_fwd_use_alu_q <= 1'b0;
-				end else begin
-					d1_fwd_v         <= 1'b0;
-					d1_fwd_use_alu_q <= 1'b0;
 				end
-				// Single-port FPR forwarding register driven directly from fpu_result (0 u_dcache/ALU cone!)
-				if (ex_out_pkt.rd_we & ex_out_pkt.rd_is_fp & ~ex_out_pkt.is_mem_rd & ~ex_out_pkt.is_mffs) begin
-					d1_ffwd_v   <= 1'b1;
-					d1_ffwd_idx <= ex_out_pkt.rd[4:0];
-				end else begin
-					d1_ffwd_v   <= 1'b0;
-				end
+				d1_ffwd_idx      <= ex_out_pkt.rd[4:0];
+				d1_q.valid       <= ex_can_leave;
+				d1_fwd_v         <= ex_can_leave & ((ex_out_pkt.rd_we & ~ex_out_pkt.rd_is_fp & ~ex_out_pkt.is_mem_rd & ~ex_out_pkt.is_sys_rd) | ex_out_pkt.upd_we);
+				d1_ffwd_v        <= ex_non_mem_leave & ex_out_pkt.rd_we & ex_out_pkt.rd_is_fp & ~ex_out_pkt.is_mem_rd & ~ex_out_pkt.is_mffs;
 			end else if (d1_advance) begin
-				d1_q.valid    <= 1'b0;
-				d1_ld_gmask_q <= 33'd0;
-				d1_ld_fmask_q <= 32'd0;
-				d1_fwd_v      <= 1'b0;
-				d1_ffwd_v     <= 1'b0;
+				d1_q.valid       <= 1'b0;
+				d1_fwd_v         <= 1'b0;
+				d1_ffwd_v        <= 1'b0;
 			end
 			// Pure non-mem FPU forwarding payload capture (zero dc_ex_ready / dc_d2_resp_valid!)
 			if (ex_non_mem_leave & ex_q.is_fpu)
 				d1_ffwd_data <= fpu_result;
 
-			// IS -> EX advance: is_ex_ready is 100% pure-FF (zero u_dcache wires on ex_q payload / is_pkt!)
+			// IS -> EX advance: is_ex_ready is 100% pure-FF (zero u_dcache wires on ex_q payload / masks / is_pkt!)
+			// When a memory op leaves EX (~is_ex_ready & ex_can_leave), only 1-bit ex_q.valid clears; masks hold
+			// harmlessly for 1 cycle until is_ex_ready==1 overwrites them on the very next cycle!
 			if (is_ex_ready) begin
 				ex_q          <= is_to_ex_pkt;
 				ex_alu_a_q    <= is_op_a;
@@ -2409,10 +2399,6 @@ always_ff @(posedge clk) begin
 				ex_ld_fmask_q <= is_ready_go ? is_ex_ld_fmask_w : 32'd0;
 			end else if (ex_can_leave) begin
 				ex_q.valid    <= 1'b0;
-				ex_wr_gmask_q <= 33'd0;
-				ex_wr_fmask_q <= 32'd0;
-				ex_ld_gmask_q <= 33'd0;
-				ex_ld_fmask_q <= 32'd0;
 			end
 
 			// Hold WB/WR-snooped operands whenever rf_ex_pkt is frozen inside u_id_rf (~ex_ready_to_rf)
@@ -2580,9 +2566,9 @@ always_ff @(posedge clk) begin
 			       sim_dc_inflight, d1_q.valid & d1_q.is_mem, d2_q.valid & d2_q.is_mem);
 		if (wr_q.valid & wr_phase2_q)
 			$fatal(1, "ppc604_core: wr_q.valid overlapped with wr_phase2_q");
-		if (((d1_ld_gmask_q | d2_ld_gmask_q | wr_all_gmask_q) & ~older_gbusy_q) != 33'd0)
+		if (((({33{d1_q.valid}} & d1_ld_gmask_q) | d2_ld_gmask_q | wr_all_gmask_q) & ~older_gbusy_q) != 33'd0)
 			$fatal(1, "ppc604_core: older_gbusy_q missed active writer");
-		if (((d1_ld_fmask_q | d2_ld_fmask_q | wr_all_fmask_q) & ~older_fbusy_q) != 32'd0)
+		if (((({32{d1_q.valid}} & d1_ld_fmask_q) | d2_ld_fmask_q | wr_all_fmask_q) & ~older_fbusy_q) != 32'd0)
 			$fatal(1, "ppc604_core: older_fbusy_q missed active writer");
 		if (ex_q.valid & is_ex_ready & ~ex_can_leave)
 			$fatal(1, "ppc604_core: is_ex_ready asserted while ex_q stalled");
