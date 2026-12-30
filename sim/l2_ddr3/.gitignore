@@ -1,0 +1,6 @@
+obj_dir*/
+build*/
+*.log
+*.vcd
+*.fst
+Vl2_ddr3_tb*
