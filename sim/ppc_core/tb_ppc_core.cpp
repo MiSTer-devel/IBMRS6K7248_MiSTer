@@ -381,11 +381,12 @@ public:
 		res.com1_all    = com1_all;
 
 		double cpi = res.retired ? double(res.cycles) / double(res.retired) : 0.0;
-		std::printf("RESULT [%s]: %s | cycles=%llu retired=%llu CPI=%.2f snoops=%llu last_post=0x%02x\n",
+		std::printf("RESULT [%s]: %s | cycles=%llu retired=%llu CPI=%.2f snoops=%llu last_post=0x%02x last_pc=0x%08x msr=0x%08x\n",
 		            label.c_str(), res.passed ? "PASS" : "FAIL",
 		            static_cast<unsigned long long>(res.cycles),
 		            static_cast<unsigned long long>(res.retired),
-		            cpi, static_cast<unsigned long long>(res.snoops_done), res.last_post);
+		            cpi, static_cast<unsigned long long>(res.snoops_done), res.last_post,
+		            last_pc, uint32_t(dut->trace_msr));
 		return res;
 	}
 
