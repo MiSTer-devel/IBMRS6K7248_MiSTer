@@ -63,8 +63,8 @@ assign HDMI_BLACKOUT = 0;
 assign HDMI_BOB_DEINT = 0;
 
 assign AUDIO_S = 1;
-wire   speaker;                         // the 8254's counter 2 through port 61, in the CPU's clock
-wire [15:0] aud_l, aud_r;                // the CS4232's codec and Sound Blaster, signed, in the CPU's clock
+wire   speaker;                         // 8254 counter 2 through port 61, in clk_bus
+wire [15:0] aud_l, aud_r;                // CS4232 codec and Sound Blaster, signed, in clk_bus
 wire [15:0] fm_snd;                      // its FM chip (IBMRS6K7248_opl, below)
 wire  [7:0] fm_vol;                      // ... at the SB mixer's FM volume (left 7:4, right 3:0)
 wire [15:0] mt32_i2s_l, mt32_i2s_r;      // an MT32-pi's synth (CLK_AUDIO)

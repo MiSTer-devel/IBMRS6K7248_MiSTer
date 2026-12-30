@@ -110,6 +110,7 @@ static void usage() {
 	       "               Enter pressed; a line that is a key's name (F1-F12 ESC ENTER BKSP TAB UP DOWN LEFT RIGHT) or #CODE\n"
 	       "               (set 2, hex; #eCODE extended) presses that key alone. With --frame FILE to watch the screen\n"
 	       "  --cpu-mhz A --bus-mhz B --mem-mhz C  run CPU, planar bus (60 MHz), and memory clocks asynchronously; default one clock\n"
+	       "  --pause-every N  toggle pll_pause_req every N clocks and verify 4-phase pll_pause_ack handshake\n"
 	       "  --com1-at CLOCK:BYTE     a byte (hex) into COM1 at that clock, at the bench's line rate (16 clocks a bit); repeatable\n"
 	       "  --stall N    stop when no new PC was retired in the last N instructions (default 2,000,000; 0 never)\n");
 }
@@ -143,6 +144,7 @@ int main(int argc, char** argv) {
 	std::vector<Ring> ring(512);                       // the last 512 instructions retired, printed at the end
 	size_t ring_n = 0;
 	unsigned cpu_mhz = 0, bus_mhz = 0, mem_mhz = 0;  // 0: clocks stepped together
+	uint64_t pause_every = 0;                      // --pause-every N: stress pll_pause_req -> pll_pause_ack
 	struct KeyAt { uint64_t clock; unsigned code; bool ext; uint64_t hold = 300000; };
 	std::vector<KeyAt> keys;                      // --key-at
 	struct ByteAt { uint64_t clock; unsigned byte; };
@@ -211,6 +213,7 @@ int main(int argc, char** argv) {
 		else if (a == "--cpu-mhz") cpu_mhz = unsigned(strtoul(next(), nullptr, 0));
 		else if (a == "--bus-mhz") bus_mhz = unsigned(strtoul(next(), nullptr, 0));
 		else if (a == "--mem-mhz") mem_mhz = unsigned(strtoul(next(), nullptr, 0));
+		else if (a == "--pause-every") pause_every = strtoull(next(), nullptr, 0);
 		else if (a == "--key-at") {
 			std::string v = next();
 			size_t c = v.find(':');
@@ -583,8 +586,42 @@ int main(int argc, char** argv) {
 		if (keys_fd < 0) { fprintf(stderr, "cannot open %s (mkfifo it first)\n", keys_path); return 1; }
 		printf("  keys from %s\n", keys_path);
 	}
+	uint64_t pause_ok = 0;
+	int pause_st = 0;   // 0=idle, 1=wait ack=1, 2=hold, 3=wait ack=0
+	int pause_timer = 0;
 	for (cycle = cycle0; cycle < max_cycles; cycle++) {
 		if (stop_req) { why = "a signal"; break; }
+#ifndef SDRAM_CHIP
+		if (pause_every) {
+			if (pause_st == 0 && cycle > 0 && (cycle % pause_every == 0)) {
+				top->pll_pause_req = 1;
+				pause_st = 1;
+				pause_timer = 0;
+			} else if (pause_st == 1) {
+				if (top->pll_pause_ack) { pause_st = 2; pause_timer = 24; }
+				else if (++pause_timer > 4000) {
+					fprintf(stderr, "FAIL: pll_pause_ack timeout (assert) at clock %llu\n", (unsigned long long)cycle);
+					return 1;
+				}
+			} else if (pause_st == 2) {
+				if (!top->pll_pause_ack) {
+					fprintf(stderr, "FAIL: pll_pause_ack dropped while pll_pause_req=1 at clock %llu\n", (unsigned long long)cycle);
+					return 1;
+				}
+				if (--pause_timer <= 0) {
+					top->pll_pause_req = 0;
+					pause_st = 3;
+					pause_timer = 0;
+				}
+			} else if (pause_st == 3) {
+				if (!top->pll_pause_ack) { pause_st = 0; pause_ok++; }
+				else if (++pause_timer > 4000) {
+					fprintf(stderr, "FAIL: pll_pause_ack timeout (release) at clock %llu\n", (unsigned long long)cycle);
+					return 1;
+				}
+			}
+		}
+#endif
 		// --keys: every 1M clocks, the FIFO's whole lines as keys, 600,000 clocks apart (a shifted one with the
 		// left shift held around it)
 		if (keys_fd >= 0 && cycle % 1000000 == 0) {
@@ -816,6 +853,7 @@ int main(int argc, char** argv) {
 	       why, (unsigned long long)cycle, (unsigned long long)instr, instr ? double(cycle) / instr : 0.0,
 	       (unsigned long long)io_count);
 	printf("last PC %08X; %llu progress codes, the last %02X\n", last_pc, (unsigned long long)post_count, post_last);
+	if (pause_every) printf("pll_pause handshakes completed: %llu (state=%d)\n", (unsigned long long)pause_ok, pause_st);
 	if (hang_lim || memdump_path) {
 		printf("the last instructions retired (pc, the word in memory, msr, clock):\n");
 		size_t n = ring_n < ring.size() ? ring_n : ring.size();

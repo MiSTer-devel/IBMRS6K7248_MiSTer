@@ -207,16 +207,20 @@ always_ff @(posedge clk_bus) bus_reset <= reset_bus;
 
 // ---- Live PLL C1 reconfig pause gate (in clk) ------------------------------
 // Drains any in-flight CPU bus request and DMA snoop before asserting
-// pll_pause_ack, then holds off new bus_cdc launches until pll_pause_req drops.
+// pll_pause_ack without cross-channel deadlock:
+//   - snoop_inflight allows snoop-triggered dirty L1D writebacks (c_req)
+//   - c_inflight allows arriving DMA snoops to break bus dm_hold stalls
+//   - cpu_snoop_ack passes ungated to bus_cdc
 (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON" *)
 logic         pause_req_s1, pause_req_s2;
 logic         pause_gate;
 logic         c_inflight;
 logic         snoop_inflight;
 
-wire          cdc_c_req         = c_req & ~pause_gate;
-wire          cpu_snoop_req_g   = cpu_snoop_req & ~pause_gate;
-wire          cpu_snoop_ack_g   = cpu_snoop_ack & ~pause_gate;
+wire          block_c           = pause_gate & ~snoop_inflight;
+wire          block_snoop       = pause_gate & ~c_inflight & ~snoop_inflight;
+wire          cdc_c_req         = c_req & ~block_c;
+wire          cpu_snoop_req_g   = cpu_snoop_req & ~block_snoop;
 
 always_ff @(posedge clk) begin
 	pause_req_s1 <= pll_pause_req;
@@ -228,24 +232,20 @@ always_ff @(posedge clk) begin
 		pll_pause_ack  <= pause_req_s2;
 	end else begin
 		if (c_ack) c_inflight <= 1'b0;
-		else if (~c_inflight & cdc_c_req) c_inflight <= 1'b1;
+		else if (~c_inflight & cdc_c_req & ~c_ack) c_inflight <= 1'b1;
 
-		if (cpu_snoop_ack_g) snoop_inflight <= 1'b0;
+		if (cpu_snoop_ack) snoop_inflight <= 1'b0;
 		else if (~snoop_inflight & cpu_snoop_req_g) snoop_inflight <= 1'b1;
 
 		if (!pause_req_s2) begin
 			pause_gate    <= 1'b0;
 			pll_pause_ack <= 1'b0;
-		end else if (!pause_gate) begin
-			if (!c_inflight && !snoop_inflight && !c_ack && !cdc_c_req && !cpu_snoop_req_g) begin
-				pause_gate    <= 1'b1;
-				pll_pause_ack <= 1'b1;
-			end else if (!c_inflight && !snoop_inflight && !c_ack) begin
-				// Block the next cycle's launch first, then acknowledge once idle
-				pause_gate <= 1'b1;
-			end
 		end else begin
-			pll_pause_ack <= 1'b1;
+			pause_gate <= 1'b1;
+			if (pause_gate && !c_inflight && !snoop_inflight &&
+			    !c_ack && !cpu_snoop_ack && !cdc_c_req && !cpu_snoop_req_g) begin
+				pll_pause_ack <= 1'b1;
+			end
 		end
 	end
 end
@@ -283,7 +283,7 @@ IBMRS6K7248_bus_cdc #(
 	.cpu_snoop_req  (cpu_snoop_req),
 	.cpu_snoop_we   (cpu_snoop_we),
 	.cpu_snoop_addr (cpu_snoop_addr),
-	.cpu_snoop_ack  (cpu_snoop_ack_g),
+	.cpu_snoop_ack  (cpu_snoop_ack),
 	.cpu_ext_irq    (cpu_ext_irq),
 	.cpu_tb_tick    (cpu_tb_tick),
 
