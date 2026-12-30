@@ -80,6 +80,16 @@ public:
     uint32_t pmu_l1d_hits    = 0;
     uint32_t pmu_l1d_misses  = 0;
 
+    struct BusTxn {
+        uint32_t byte_pa;
+        bool     we;
+        bool     line;
+        uint8_t  be;
+    };
+    bool record_bus     = false;
+    bool strict_mmio_be = false;
+    std::vector<BusTxn> bus_log;
+
     PpcMemHarness() : ram(RAM_SIZE, 0) {
         dut = new Vppc_mem_tb;
         clear_inputs();
@@ -177,6 +187,10 @@ public:
                 mem_timer = 0;
                 dut->mem_ack = 1;
                 uint32_t byte_pa = (dut->mem_addr << 2) & (RAM_SIZE - 1);
+                if (record_bus) {
+                    bus_log.push_back(BusTxn{byte_pa, dut->mem_we != 0, dut->mem_line != 0,
+                                             uint8_t(dut->mem_be & 0xFu)});
+                }
                 if (dut->mem_line) {
                     uint32_t base = byte_pa & ~31u;
                     if (dut->mem_we) {
@@ -194,7 +208,20 @@ public:
                     if (dut->mem_we) {
                         ram_wr32(byte_pa, dut->mem_wdata[0], dut->mem_be & 0xF);
                     } else {
-                        dut->mem_rdata[0] = ram_rd32(byte_pa);
+                        uint32_t raw_w = ram_rd32(byte_pa);
+                        if (strict_mmio_be) {
+                            uint32_t masked_w = 0;
+                            for (int lane = 0; lane < 4; lane++) {
+                                uint32_t sh = uint32_t(24 - 8 * lane);
+                                if (dut->mem_be & (8u >> lane))
+                                    masked_w |= (raw_w & (0xFFu << sh));
+                                else
+                                    masked_w |= (0xEEu << sh);
+                            }
+                            dut->mem_rdata[0] = masked_w;
+                        } else {
+                            dut->mem_rdata[0] = raw_w;
+                        }
                     }
                 }
             }
@@ -1255,7 +1282,516 @@ int main(int argc, char** argv) {
         std::printf("[ppc_mem] Test 13 (10000 back-to-back pipelined streaming ops + async mid-flight snoops) PASSED!\n");
     }
 
-    std::printf("[ppc_mem] ALL 13 DIRECTED & RANDOMIZED TORTURE SUITES PASSED! (cycles=%llu, DTLB_walks=%u, L1D_hits=%u, L1D_misses=%u)\n",
+    // =========================================================================
+    // Test 14: Directed Corner-Case Regressions
+    //   14a: S_IDLE snoop-vs-unpinned-SB deadlock & WT/CI ordering before snoop/PTW
+    //   14b: CI / uncached load with d2_data_stale_q == 1 never issues 32B line fill
+    //   14c: Uncached/CI S_UNC_REQ word selection & exact per-lane mem_be (BE & LE)
+    //   14d: 32KB 604e uncommitted SB synonym eviction, victim pinning & coal_prev
+    // =========================================================================
+    {
+        h.clear_inputs();
+        h.reset_dut();
+        h.mem_delay_cfg = 2;
+
+        // --- 14a-1 & 14a-2: S_IDLE deadlock when cacheable SB entry has way_valid=0 during snoop_req=1 ---
+        const uint32_t PA_DL1 = 0x00120000u;
+        const uint32_t PA_DL2 = 0x00120040u;
+        h.ram_wr32(PA_DL1 + 0, 0x11110001u);
+        h.ram_wr32(PA_DL1 + 4, 0x11110002u);
+        h.ram_wr32(PA_DL2 + 0, 0x22220001u);
+        h.ram_wr32(PA_DL2 + 4, 0x22220002u);
+
+        // Scenario A: uncommitted store unpinned by snoop #1, then commits while snoop #2 holds snoop_req=1
+        CHECK(h.load32(PA_DL1).rdata == 0x11110001u, "14a-1 warm load failed");
+        h.store32(PA_DL1, 0xDEAD14A1u, 4, /*auto_commit=*/false);
+        h.do_snoop(PA_DL1, true); // clears sb[0].way_valid = 0 while uncommitted!
+        h.dut->snoop_req       = 1;
+        h.dut->snoop_we        = 1;
+        h.dut->snoop_addr      = (PA_DL1 >> 5) & 0x07FFFFFFu;
+        h.dut->wb_store_commit = 1;
+        h.tick();
+        h.dut->wb_store_commit = 0;
+        {
+            int guard = 0;
+            while (true) {
+                h.dut->eval();
+                h.step_downstream_bus();
+                h.dut->eval();
+                bool acked = h.dut->snoop_ack != 0;
+                h.dut->clk = 1; h.dut->eval();
+                h.dut->clk = 0; h.dut->eval();
+                h.cycle++;
+                if (acked) break;
+                CHECK(++guard < 500, "14a-1 S_IDLE deadlocked on unpinned committed SB entry + snoop_req!");
+            }
+            h.dut->snoop_req  = 0;
+            h.dut->snoop_we   = 0;
+            h.dut->snoop_addr = 0;
+        }
+        CHECK(h.ram_rd32(PA_DL1) == 0xDEAD14A1u && h.ram_rd32(PA_DL1 + 4) == 0x11110002u,
+              "14a-1 committed bytes missing before snoop_ack: got 0x%08x", h.ram_rd32(PA_DL1));
+
+        // Scenario B: wb_store_commit=1 and snoop_req=1 & snoop_we=1 arrive on exact same cycle on resident line
+        CHECK(h.load32(PA_DL2).rdata == 0x22220001u, "14a-2 warm load failed");
+        h.store32(PA_DL2, 0xBEEF14A2u, 4, /*auto_commit=*/false);
+        h.dut->wb_store_commit = 1;
+        h.dut->snoop_req       = 1;
+        h.dut->snoop_we        = 1;
+        h.dut->snoop_addr      = (PA_DL2 >> 5) & 0x07FFFFFFu;
+        {
+            int guard = 0;
+            while (true) {
+                h.dut->eval();
+                h.step_downstream_bus();
+                h.dut->eval();
+                bool acked = h.dut->snoop_ack != 0;
+                h.dut->clk = 1; h.dut->eval();
+                h.dut->clk = 0; h.dut->eval();
+                h.cycle++;
+                h.dut->wb_store_commit = 0;
+                if (acked) break;
+                CHECK(++guard < 500, "14a-2 S_IDLE deadlocked on simultaneous commit + snoop_we!");
+            }
+            h.dut->snoop_req  = 0;
+            h.dut->snoop_we   = 0;
+            h.dut->snoop_addr = 0;
+        }
+        CHECK(h.ram_rd32(PA_DL2) == 0xBEEF14A2u && h.ram_rd32(PA_DL2 + 4) == 0x22220002u,
+              "14a-2 committed bytes missing before snoop_ack: got 0x%08x", h.ram_rd32(PA_DL2));
+
+        // --- 14a-3 & 14a-4: Committed CI and WT store ordering before DMA snoop & before PTW walk ---
+        // DBAT0 (bat[8..9]):  0x30000000 -> PA 0x00200000 (256 KB, WIMG=0100 CI, PP=10 RW)
+        // DBAT1 (bat[10..11]):0x30040000 -> PA 0x00240000 (256 KB, WIMG=1000 WT, PP=10 RW)
+        // DBAT2 (bat[12..13]):0x40000000 -> PA 0x00380000 (256 KB, WIMG=0100 CI alias to HTAB!)
+        // DBAT3 (bat[14..15]):0x20000000 -> PA 0x00280000 (256 KB, WIMG=0010 WB cacheable, PP=10 RW)
+        h.dut->bat[8]  = 0x30000007u; h.dut->bat[9]  = 0x00200022u; // WIMG=0100 (CI)
+        h.dut->bat[10] = 0x30040007u; h.dut->bat[11] = 0x00240042u; // WIMG=1000 (WT)
+        h.dut->bat[12] = 0x40000007u; h.dut->bat[13] = 0x00380022u; // WIMG=0100 (CI HTAB)
+        h.dut->bat[14] = 0x20000007u; h.dut->bat[15] = 0x00280012u; // WIMG=0010 (WB)
+        h.dut->sdr1    = HTAB_BASE;
+        h.dut->sr[1]   = (1u << 29) | 0x001111u;
+        h.dut->msr_dr  = 1;
+        h.mem_delay_cfg = 3;
+
+        // Committed CI store followed immediately by snoop_req: must reach RAM BEFORE snoop_ack!
+        h.ram_wr32(0x00200000u, 0x00000000u);
+        h.store32(0x30000000u, 0xC1C114A3u, 4, /*auto_commit=*/true);
+        h.do_snoop(0x00200000u, false);
+        CHECK(h.ram_rd32(0x00200000u) == 0xC1C114A3u,
+              "14a-3 snoop bypassed committed CI store! got=0x%08x", h.ram_rd32(0x00200000u));
+
+        // Committed WT store (with commit on exact cycle snoop_req asserts) must reach RAM BEFORE snoop_ack!
+        h.ram_wr32(0x00240000u, 0x00000000u);
+        h.store32(0x30040000u, 0x777714A3u, 4, /*auto_commit=*/false);
+        h.dut->wb_store_commit = 1;
+        h.dut->snoop_req       = 1;
+        h.dut->snoop_we        = 0;
+        h.dut->snoop_addr      = (0x00240000u >> 5) & 0x07FFFFFFu;
+        {
+            int guard = 0;
+            while (true) {
+                h.dut->eval();
+                h.step_downstream_bus();
+                h.dut->eval();
+                bool acked = h.dut->snoop_ack != 0;
+                h.dut->clk = 1; h.dut->eval();
+                h.dut->clk = 0; h.dut->eval();
+                h.cycle++;
+                h.dut->wb_store_commit = 0;
+                if (acked) break;
+                CHECK(++guard < 500, "14a-3 WT snoop timed out");
+            }
+            h.dut->snoop_req  = 0;
+            h.dut->snoop_addr = 0;
+        }
+        CHECK(h.ram_rd32(0x00240000u) == 0x777714A3u,
+              "14a-3 snoop bypassed committed WT store! got=0x%08x", h.ram_rd32(0x00240000u));
+
+        // 14a-4: Committed CI store to PTE in RAM must drain BEFORE younger DTLB walk reads PTE (including S_MMU_WAIT commit!)
+        const uint32_t EA_PTW_ORD = 0x100D5000u;
+        uint32_t pte_pa = h.install_pte(h.dut->sdr1, 0x1111u, EA_PTW_ORD, 0x00150u, 0x2, 0x2, false, 2, false, false);
+        uint32_t valid_pte_w0 = h.ram_rd32(pte_pa + 0);
+        h.ram_wr32(pte_pa + 0, 0x00000000u); // Initially invalid in RAM!
+        h.ram_wr32(0x00150000u, 0x99887766u);
+        h.do_tlbie(EA_PTW_ORD);
+
+        // Push uncommitted CI store writing valid PTE w0 via CI DBAT2 alias, then launch load to EA_PTW_ORD
+        // and commit the CI store on the cycle EA_PTW_ORD enters D2 / S_MMU_WAIT!
+        uint32_t ci_pte_ea = 0x40000000u + (pte_pa - HTAB_BASE);
+        h.store32(ci_pte_ea, valid_pte_w0, 4, /*auto_commit=*/false);
+
+        h.dut->ex_valid = 1;
+        h.dut->ex_rd    = 1;
+        h.dut->ex_we    = 0;
+        h.dut->ex_cop   = COP_WORD;
+        h.dut->ex_size  = 4;
+        h.dut->ex_ea    = EA_PTW_ORD;
+        while (true) {
+            h.dut->eval();
+            if (h.dut->ex_ready) break;
+            h.tick();
+        }
+        h.tick(); // EX -> D1 (DTLB misses, PTW starts!)
+        h.dut->ex_valid = 0;
+        // Commit the older CI PTE store while younger load is entering D2 / S_MMU_WAIT!
+        h.dut->wb_store_commit = 1;
+        h.tick();
+        h.dut->wb_store_commit = 0;
+        {
+            int guard = 0;
+            bool got = false;
+            MemResp r;
+            while (!got) {
+                h.dut->eval();
+                if (h.dut->d2_resp_valid) {
+                    r.exc_valid = h.dut->d2_exc_valid != 0;
+                    r.rdata     = h.dut->d2_rdata;
+                    got         = true;
+                }
+                h.tick();
+                CHECK(++guard < 1000, "14a-4 PTW ordering test timed out");
+            }
+            CHECK(!r.exc_valid && r.rdata == 0x99887766u,
+                  "14a-4 PTW bypassed committed CI PTE store! exc=%d rdata=0x%llx",
+                  int(r.exc_valid), (unsigned long long)r.rdata);
+        }
+        h.wait_sb_empty();
+
+        // --- 14b: CI / uncached load with d2_data_stale_q == 1 must NEVER issue a 32B line fill ---
+        h.mem_delay_cfg = 1;
+        const uint32_t EA_WB_SAME = 0x20000080u; // PA 0x00280080, set 0x04, dw 0
+        const uint32_t EA_CI_SAME = 0x30000080u; // PA 0x00200080, set 0x04, dw 0 (CI!)
+        h.ram_wr32(0x00280080u, 0xAAAA0001u);
+        h.ram_wr32(0x00200080u, 0xA55A14B0u);
+        CHECK(h.load32(EA_WB_SAME).rdata == 0xAAAA0001u, "14b warm WB load failed");
+
+        // Allocate uncommitted cacheable store to {set 0x04, dw 0}, stall younger CI load in D2 with wb_older_busy=1,
+        // and commit the cacheable store so S_FSM_WR drains to {set 0x04, dw 0} while CI load sits in D2!
+        h.store32(EA_WB_SAME, 0x12345678u, 4, /*auto_commit=*/false);
+        h.dut->wb_older_busy = 1;
+        h.dut->ex_valid      = 1;
+        h.dut->ex_rd         = 1;
+        h.dut->ex_we         = 0;
+        h.dut->ex_cop        = COP_WORD;
+        h.dut->ex_size       = 4;
+        h.dut->ex_ea         = EA_CI_SAME;
+        while (true) { h.dut->eval(); if (h.dut->ex_ready) break; h.tick(); }
+        h.tick(); // EX -> D1
+        h.dut->ex_valid = 0;
+        h.tick(); // D1 -> D2 (stalled by wb_older_busy=1)
+        h.dut->wb_store_commit = 1;
+        h.tick();
+        h.dut->wb_store_commit = 0;
+        for (int c = 0; c < 4; c++) h.tick(); // let S_FSM_WR drain EA_WB_SAME!
+
+        h.bus_log.clear();
+        h.record_bus         = true;
+        h.dut->wb_older_busy = 0;
+        {
+            int guard = 0;
+            uint64_t val = 0;
+            while (true) {
+                h.dut->eval();
+                if (h.dut->d2_resp_valid) {
+                    val = h.dut->d2_rdata;
+                    h.tick();
+                    break;
+                }
+                h.tick();
+                CHECK(++guard < 500, "14b CI load timed out");
+            }
+            CHECK(val == 0xA55A14B0u, "14b CI load wrong value: 0x%llx", (unsigned long long)val);
+            CHECK(h.bus_log.size() == 1 && !h.bus_log[0].line && !h.bus_log[0].we &&
+                  h.bus_log[0].byte_pa == 0x00200080u && h.bus_log[0].be == 0xFu,
+                  "14b CI load issued illegal bus txn! cnt=%zu line=%d pa=0x%08x be=0x%x",
+                  h.bus_log.size(), h.bus_log.empty() ? -1 : int(h.bus_log[0].line),
+                  h.bus_log.empty() ? 0u : h.bus_log[0].byte_pa,
+                  h.bus_log.empty() ? 0u : unsigned(h.bus_log[0].be));
+        }
+        // Prove EA_CI_SAME was NOT installed into L1D by mutating backing RAM directly
+        h.ram_wr32(0x00200080u, 0xF00DF00Du);
+        h.bus_log.clear();
+        CHECK(h.load32(EA_CI_SAME).rdata == 0xF00DF00Du, "14b CI address was illegally cached in L1D!");
+        CHECK(h.bus_log.size() == 1 && !h.bus_log[0].line, "14b second CI load missed single-word MMIO path!");
+        h.record_bus = false;
+
+        // --- 14c: Uncached/CI S_UNC_REQ word selection & exact per-lane mem_be (BE & LE) ---
+        const uint32_t EA_MMIO = 0x30001000u;
+        const uint32_t PA_MMIO = 0x00201000u;
+        for (uint32_t b = 0; b < 32; b++) {
+            h.ram[PA_MMIO + b] = uint8_t(0x20u + b);
+        }
+        h.strict_mmio_be = true;
+        h.record_bus     = true;
+        h.dut->msr_le    = 0;
+
+        // BE byte loads +0..+7: single beat, exact 1-hot mem_be
+        for (uint32_t off = 0; off < 8; off++) {
+            h.bus_log.clear();
+            MemResp r = h.load32(EA_MMIO + off, 1);
+            uint8_t exp_be = uint8_t(8u >> (off & 3u));
+            uint32_t exp_pa = PA_MMIO + (off & ~3u);
+            CHECK(r.rdata == (0x20u + off), "14c BE lbz off=%u got=0x%llx", off, (unsigned long long)r.rdata);
+            CHECK(h.bus_log.size() == 1 && !h.bus_log[0].line && h.bus_log[0].byte_pa == exp_pa &&
+                  h.bus_log[0].be == exp_be,
+                  "14c BE lbz off=%u bus mismatch cnt=%zu pa=0x%x be=0x%x",
+                  off, h.bus_log.size(), h.bus_log[0].byte_pa, h.bus_log[0].be);
+        }
+
+        // BE doubleword-crossing unaligned loads starting in word 1 (ea[2]=1): lhz +7, lwz +5/+6/+7, lfd +4!
+        h.bus_log.clear();
+        {
+            MemResp r = h.load32(EA_MMIO + 7, 2); // bytes +7 (0x27) and +8 (0x28)
+            CHECK(r.rdata == 0x2728u, "14c BE unaligned CI lhz +7 got=0x%llx exp=0x2728", (unsigned long long)r.rdata);
+            CHECK(h.bus_log.size() == 2 &&
+                  h.bus_log[0].byte_pa == (PA_MMIO + 4) && h.bus_log[0].be == 0x1u &&
+                  h.bus_log[1].byte_pa == (PA_MMIO + 8) && h.bus_log[1].be == 0x8u,
+                  "14c BE lhz +7 wrong MMIO beats!");
+        }
+        h.bus_log.clear();
+        {
+            MemResp r = h.load32(EA_MMIO + 6, 4); // bytes +6..+9: 0x26272829
+            CHECK(r.rdata == 0x26272829u, "14c BE unaligned CI lwz +6 got=0x%llx exp=0x26272829",
+                  (unsigned long long)r.rdata);
+            CHECK(h.bus_log.size() == 2 &&
+                  h.bus_log[0].byte_pa == (PA_MMIO + 4) && h.bus_log[0].be == 0x3u &&
+                  h.bus_log[1].byte_pa == (PA_MMIO + 8) && h.bus_log[1].be == 0xCu,
+                  "14c BE lwz +6 wrong MMIO beats!");
+        }
+        h.bus_log.clear();
+        {
+            MemResp r = h.load32(EA_MMIO + 5, 4); // bytes +5..+8: 0x25262728
+            CHECK(r.rdata == 0x25262728u, "14c BE unaligned CI lwz +5 got=0x%llx exp=0x25262728",
+                  (unsigned long long)r.rdata);
+            CHECK(h.bus_log.size() == 2 &&
+                  h.bus_log[0].byte_pa == (PA_MMIO + 4) && h.bus_log[0].be == 0x7u &&
+                  h.bus_log[1].byte_pa == (PA_MMIO + 8) && h.bus_log[1].be == 0x8u,
+                  "14c BE lwz +5 wrong MMIO beats!");
+        }
+        h.bus_log.clear();
+        {
+            MemReq rq;
+            rq.ea    = EA_MMIO + 4; // BE word-aligned lfd at +4 crossing doubleword!
+            rq.rd    = true;
+            rq.size  = 8;
+            rq.is_fp = true;
+            MemResp r = h.exec_mem(rq);
+            CHECK(r.rdata == 0x2425262728292A2BULL,
+                  "14c BE CI lfd +4 got=0x%llx", (unsigned long long)r.rdata);
+            CHECK(h.bus_log.size() == 2 &&
+                  h.bus_log[0].byte_pa == (PA_MMIO + 4) && h.bus_log[0].be == 0xFu &&
+                  h.bus_log[1].byte_pa == (PA_MMIO + 8) && h.bus_log[1].be == 0xFu,
+                  "14c BE CI lfd +4 issued spurious word-0 read! cnt=%zu", h.bus_log.size());
+        }
+
+        // LE (msr_le=1) byte, halfword, and word CI loads: exact munged word & mem_be!
+        h.dut->msr_le = 1;
+        for (uint32_t off = 0; off < 8; off++) {
+            h.bus_log.clear();
+            MemResp r = h.load32(EA_MMIO + off, 1);
+            uint32_t m_off  = off ^ 7u;
+            uint32_t exp_pa = PA_MMIO + (m_off & ~3u);
+            uint8_t  exp_be = uint8_t(8u >> (m_off & 3u));
+            CHECK(r.rdata == (0x20u + m_off), "14c LE lbz off=%u got=0x%llx", off, (unsigned long long)r.rdata);
+            CHECK(h.bus_log.size() == 1 && h.bus_log[0].byte_pa == exp_pa && h.bus_log[0].be == exp_be,
+                  "14c LE lbz off=%u bus mismatch!", off);
+        }
+        for (uint32_t off = 0; off < 8; off += 2) {
+            h.bus_log.clear();
+            MemResp r = h.load32(EA_MMIO + off, 2);
+            uint32_t m_off  = off ^ 6u;
+            uint32_t exp_pa = PA_MMIO + (m_off & ~3u);
+            uint8_t  exp_be = uint8_t(0xCu >> (m_off & 2u));
+            uint32_t exp_v  = (uint32_t(0x20u + m_off) << 8) | uint32_t(0x21u + m_off);
+            CHECK(r.rdata == exp_v, "14c LE lhz off=%u got=0x%llx exp=0x%x", off, (unsigned long long)r.rdata, exp_v);
+            CHECK(h.bus_log.size() == 1 && h.bus_log[0].byte_pa == exp_pa && h.bus_log[0].be == exp_be,
+                  "14c LE lhz off=%u bus mismatch!", off);
+        }
+        h.dut->msr_le    = 0;
+        h.strict_mmio_be = false;
+        h.record_bus     = false;
+
+        // --- 14d: 32KB 604e uncommitted SB synonym eviction, coal_prev set_idx guard & victim pinning ---
+        h.dut->mode_604e = 1;
+        const uint32_t VA_SYN0 = 0x10016000u; // EA[12] = 0 -> set {0, 0x00}
+        const uint32_t VA_SYN1 = 0x10017000u; // EA[12] = 1 -> set {1, 0x00}
+        const uint32_t PA_SYN  = 0x00160000u;
+        h.install_pte(h.dut->sdr1, 0x1111u, VA_SYN0, PA_SYN >> 12, 0x2, 0x2, false, 0, true, true);
+        h.install_pte(h.dut->sdr1, 0x1111u, VA_SYN1, PA_SYN >> 12, 0x2, 0x2, false, 1, true, true);
+        h.do_tlbie(VA_SYN0);
+        h.do_tlbie(VA_SYN1);
+        for (uint32_t w = 0; w < 8; w++)
+            h.ram_wr32(PA_SYN + 4 * w, 0xA0000000u + w);
+
+        // Warm VA_SYN0 into {0, idx}, push uncommitted store sb[0] via VA_SYN0, then read via VA_SYN1
+        // before sb[0] commits (forcing S_SYN_RES to invalidate {0, idx} and install {1, idx})!
+        CHECK(h.load32(VA_SYN0 + 0).rdata == 0xA0000000u, "14d-1 warm VA_SYN0 failed");
+        h.store32(VA_SYN0 + 0, 0x55667788u, 4, /*auto_commit=*/false);
+        CHECK(h.load32(VA_SYN1 + 0).rdata == 0x55667788u, "14d-1 synonym SB forward failed");
+        CHECK(h.load32(VA_SYN1 + 4).rdata == 0xA0000001u, "14d-1 synonym word 1 failed");
+        // Now commit sb[0] & drain, then mutate word 2 via VA_SYN1 so {1, idx} holds latest dirty line!
+        h.dut->wb_store_commit = 1;
+        h.tick();
+        h.dut->wb_store_commit = 0;
+        h.wait_sb_empty();
+        h.store32(VA_SYN1 + 8, 0x99AABBCCu, 4, /*auto_commit=*/true);
+        h.wait_sb_empty();
+
+        // Reading via VA_SYN0 MUST NOT hit a resurrected stale {0, idx} line!
+        for (uint32_t w = 0; w < 8; w++) {
+            uint32_t exp_w = (w == 0) ? 0x55667788u : (w == 2) ? 0x99AABBCCu : (0xA0000000u + w);
+            CHECK(h.load32(VA_SYN0 + 4 * w).rdata == exp_w,
+                  "14d-1 stale synonym resurrected on VA_SYN0 word %u: got=0x%llx exp=0x%08x",
+                  w, (unsigned long long)h.load32(VA_SYN0 + 4 * w).rdata, exp_w);
+        }
+        for (uint32_t w = 0; w < 8; w++) {
+            uint32_t exp_w = (w == 0) ? 0x55667788u : (w == 2) ? 0x99AABBCCu : (0xA0000000u + w);
+            CHECK(h.load32(VA_SYN1 + 4 * w).rdata == exp_w,
+                  "14d-1 VA_SYN1 word %u mismatch!", w);
+        }
+
+        // 14d-2: Opposite-set same-pa_dw stores must NOT coalesce under a stale set_idx
+        h.store32(VA_SYN0 + 0, 0x11u, 1, /*auto_commit=*/false); // in {0, idx}
+        CHECK(h.load32(VA_SYN1 + 4).rdata == 0xA0000001u, "14d-2 move to VA_SYN1 failed");
+        h.store32(VA_SYN1 + 1, 0x22u, 1, /*auto_commit=*/false); // in {1, idx}, same pa_dw!
+        h.dut->wb_store_commit = 1; h.tick(); h.dut->wb_store_commit = 0;
+        h.dut->wb_store_commit = 1; h.tick(); h.dut->wb_store_commit = 0;
+        h.wait_sb_empty();
+        CHECK(h.load32(VA_SYN0 + 0).rdata == 0x11227788u && h.load32(VA_SYN1 + 0).rdata == 0x11227788u,
+              "14d-2 opposite-set same-dw coalescing corrupted line: got=0x%llx",
+              (unsigned long long)h.load32(VA_SYN0 + 0).rdata);
+
+        // 14d-3: 5-way same-set eviction under 3 & 4 uncommitted SB entries + dcbt S_PF_RES prefetch
+        h.dut->msr_dr = 0; // Real mode: 5 lines 32 KB apart all map to set 0x20 in 32 KB mode!
+        const uint32_t SET_OFF = 0x00000400u;
+        uint32_t p5[5];
+        for (int k = 0; k < 5; k++) {
+            p5[k] = 0x00170000u + uint32_t(k) * 0x8000u + SET_OFF;
+            for (uint32_t w = 0; w < 8; w++)
+                h.ram_wr32(p5[k] + 4 * w, (0xD0000000u | (uint32_t(k) << 16) | w));
+        }
+        for (int k = 0; k < 4; k++)
+            CHECK(h.load32(p5[k]).rdata == (0xD0000000u | (uint32_t(k) << 16)), "14d-3 warm %d failed", k);
+
+        // Pin 3 ways with uncommitted stores, trigger dcbt prefetch to p5[4], let prefetch finish, then commit!
+        for (int k = 0; k < 3; k++)
+            h.store32(p5[k] + 4, 0xE1000000u + uint32_t(k), 4, /*auto_commit=*/false);
+        {
+            MemReq pf;
+            pf.ea  = p5[4];
+            pf.cop = COP_DCBT;
+            h.exec_mem(pf, false);
+            for (int c = 0; c < 20; c++) h.tick(); // allow S_PF_LOOK -> S_PF_RES -> S_FILL_WR while sb[0..2] uncommitted!
+        }
+        for (int k = 0; k < 3; k++) {
+            h.dut->wb_store_commit = 1; h.tick(); h.dut->wb_store_commit = 0;
+        }
+        h.wait_sb_empty();
+        for (int k = 0; k < 5; k++) {
+            uint32_t exp0 = 0xD0000000u | (uint32_t(k) << 16) | 0u;
+            uint32_t exp1 = (k < 3) ? (0xE1000000u + uint32_t(k)) : (0xD0000000u | (uint32_t(k) << 16) | 1u);
+            CHECK(h.load32(p5[k] + 0).rdata == exp0 && h.load32(p5[k] + 4).rdata == exp1,
+                  "14d-3 dcbt prefetch victim corrupted pinned SB way %d!", k);
+        }
+
+        // Now pin ALL 4 ways with 4 uncommitted stores by pipelining load(p5[4]) into EX->D1 on the exact cycle
+        // the 4th store retires from D2 into sb[3] (so d2_way_pinned == 4'b1111 when p5[4] misses in D2!),
+        // then commit all 4 stores and verify all 5 lines are 100% intact!
+        for (int k = 0; k < 4; k++)
+            CHECK(h.load32(p5[k]).rdata == (0xD0000000u | (uint32_t(k) << 16)), "14d-3 rewarm %d failed", k);
+        for (int k = 0; k < 3; k++)
+            h.store32(p5[k] + 8, 0xF2000000u + uint32_t(k), 4, /*auto_commit=*/false);
+
+        // Launch 4th store (p5[3]) into EX -> D1 (sb_count == 3 -> ex_ready == 1)
+        h.dut->ex_valid = 1; h.dut->ex_we = 1; h.dut->ex_rd = 0; h.dut->ex_cop = COP_WORD;
+        h.dut->ex_size  = 4; h.dut->ex_ea = p5[3] + 8; h.dut->ex_wdata = 0xF2000003u;
+        while (true) { h.dut->eval(); if (h.dut->ex_ready) break; h.tick(); }
+        h.tick(); // p5[3] enters D1
+
+        // Immediately pipeline load(p5[4]) at EX while p5[3] steps D1 -> D2 -> sb[3]
+        h.dut->ex_valid = 1; h.dut->ex_we = 0; h.dut->ex_rd = 1; h.dut->ex_cop = COP_WORD;
+        h.dut->ex_size  = 4; h.dut->ex_ea = p5[4];
+        while (true) { h.dut->eval(); if (h.dut->ex_ready) break; h.tick(); }
+        h.tick(); // p5[4] enters D1 while p5[3] retires into sb[3] (all 4 ways now pinned!)
+        h.dut->ex_valid = 0;
+        {
+            int guard = 0;
+            uint64_t r4 = 0;
+            while (true) {
+                h.dut->eval();
+                if (h.dut->d2_resp_valid && !h.dut->d2_store_alloc) {
+                    r4 = h.dut->d2_rdata;
+                    h.tick();
+                    break;
+                }
+                h.tick();
+                CHECK(++guard < 500, "14d-3 5th line load timed out");
+            }
+            CHECK(r4 == (0xD0000000u | (4u << 16)), "14d-3 5th line load wrong rdata: 0x%llx",
+                  (unsigned long long)r4);
+        }
+        for (int k = 0; k < 4; k++) {
+            h.dut->wb_store_commit = 1; h.tick(); h.dut->wb_store_commit = 0;
+        }
+        h.wait_sb_empty();
+        for (int k = 0; k < 5; k++) {
+            uint32_t exp2 = (k < 4) ? (0xF2000000u + uint32_t(k)) : (0xD0000000u | (4u << 16) | 2u);
+            CHECK(h.load32(p5[k] + 8).rdata == exp2,
+                  "14d-3 4-pinned eviction corrupted line %d: got=0x%llx exp=0x%08x",
+                  k, (unsigned long long)h.load32(p5[k] + 8).rdata, exp2);
+        }
+
+        // 14d-4: Unaligned BE line-crossing store where snoop_we invalidates Pass-0 line while Pass-2 is in flight!
+        const uint32_t PA_P0 = 0x001A0000u;
+        h.do_snoop(PA_P0 + 0, true);
+        h.do_snoop(PA_P0 + 32, true);
+        h.ram_wr32(PA_P0 + 28, 0xAAAA0000u);
+        h.ram_wr32(PA_P0 + 32, 0x0000BBBBu);
+        CHECK(h.load32(PA_P0 + 28).rdata == 0xAAAA0000u, "14d-4 warm Pass-0 line failed"); // PA_P0+0 warm, PA_P0+32 cold!
+
+        h.dut->ex_valid = 1; h.dut->ex_we = 1; h.dut->ex_rd = 0; h.dut->ex_cop = COP_WORD;
+        h.dut->ex_size  = 4; h.dut->ex_ea = PA_P0 + 30; h.dut->ex_wdata = 0xCAFE14D4u;
+        while (true) { h.dut->eval(); if (h.dut->ex_ready) break; h.tick(); }
+        h.tick(); // EX -> D1 (Pass 0)
+        h.dut->ex_valid = 0;
+        h.tick(); // D1 -> D2 (Pass 0 hits, steps to Pass 2!)
+        h.tick(); // S_D1_RELAUNCH (Pass 2)
+
+        // Assert snoop_we on Pass-0 line (PA_P0+0) while Pass-2 (PA_P0+32) is missing/refilling!
+        h.dut->snoop_req  = 1;
+        h.dut->snoop_we   = 1;
+        h.dut->snoop_addr = (PA_P0 >> 5) & 0x07FFFFFFu;
+        {
+            int guard = 0;
+            bool st_done = false, sn_done = false;
+            while (!(st_done && sn_done)) {
+                h.dut->eval();
+                h.step_downstream_bus();
+                h.dut->eval();
+                if (!st_done && h.dut->d2_resp_valid) st_done = true;
+                if (!sn_done && h.dut->snoop_ack)     sn_done = true;
+                h.dut->clk = 1; h.dut->eval();
+                h.dut->clk = 0; h.dut->eval();
+                h.cycle++;
+                if (sn_done) {
+                    h.dut->snoop_req  = 0;
+                    h.dut->snoop_we   = 0;
+                    h.dut->snoop_addr = 0;
+                }
+                CHECK(++guard < 1000, "14d-4 mid-pass2 snoop timed out");
+            }
+        }
+        h.dut->wb_store_commit = 1; h.tick(); h.dut->wb_store_commit = 0;
+        h.wait_sb_empty();
+        CHECK(h.load32(PA_P0 + 28).rdata == 0xAAAACAFEu && h.load32(PA_P0 + 32).rdata == 0x14D4BBBBu,
+              "14d-4 mid-pass2 snoop unpinning failed: w28=0x%llx w32=0x%llx",
+              (unsigned long long)h.load32(PA_P0 + 28).rdata, (unsigned long long)h.load32(PA_P0 + 32).rdata);
+
+        std::printf("[ppc_mem] Test 14 (Directed regressions: S_IDLE snoop/SB deadlock & WT/CI/PTW ordering, CI stale-flag guard, BE/LE MMIO mem_be, 604e SB synonym/victim/pass-0 unpinning) PASSED!\n");
+    }
+
+    std::printf("[ppc_mem] ALL 14 DIRECTED & RANDOMIZED TORTURE SUITES PASSED! (cycles=%llu, DTLB_walks=%u, L1D_hits=%u, L1D_misses=%u)\n",
                 (unsigned long long)h.cycle, h.pmu_dtlb_misses, h.pmu_l1d_hits, h.pmu_l1d_misses);
     return 0;
 }
