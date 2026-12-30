@@ -1,44 +1,40 @@
 //============================================================================
 //
 //  IBMRS6K7248 - the machine around the CPU
-//  The CPU, the machine and the clock crossing to memory, as one block
+//  The CPU (clk), async bus/snoop bridge, planar machine (clk_bus = 60 MHz),
+//  and memory crossing (clk_b = 100 MHz), as one block:
 //
-//    DSPPC604 --(memory port)--> IBMRS6K7248_machine --(RAM, ROM)--> DSPPC604_memcdc --> b_*
-//                  ^ snoop                 | the 53C810's SCSI bus
-//                  +-- (the 810's DMA) ----+--> IBMRS6K7248_scsitgt --(clk_b)--> sd_* (hps_io)
-//
-//  Everything left of the crossing runs in the CPU's clock; b_* is the same
-//  port protocol in the memory's clock, addressed by SDRAM offset, for the
-//  SDRAM controller (or the test bench's memory). The MiSTer top and the
-//  test bench both instantiate this block, so the bench runs the machine
-//  exactly as the FPGA does. (Both clocks are 100 MHz on the board; the
-//  crossing stays, as in MacPPC7300, so the two may differ.)
-//
-//  The CPU's retirement trace is brought out for the test bench and the
-//  heartbeat LED; the machine's device accesses (io_*) for the bench.
+//    DSPPC604 (clk) <--> IBMRS6K7248_bus_cdc <--> IBMRS6K7248_machine (clk_bus)
+//                                                    |-- RAM/ROM --> DSPPC604_memcdc --> b_* (clk_b)
+//                                                    +-- 53C810 ---> IBMRS6K7248_scsitgt --> sd_* (clk_b)
 //
 //============================================================================
 
 module IBMRS6K7248_system
 #(
-	parameter int unsigned CPU_HZ = 100_000_000,
+	parameter int unsigned CPU_HZ = 109_090_909,
+	parameter int unsigned BUS_HZ = 60_000_000,
 	parameter int unsigned TB_HZ  = 16_666_667,
 	parameter int unsigned PERF   = 0,            // 1: the CPU's performance counters
 	parameter int unsigned LE_MODE = 1,           // 1: little-endian mode, the CPU's munging and the MPC105's swap
 	parameter int unsigned UART_FAST = 0,         // 1 (the bench only): the serial ports at CLK_HZ / 16
 	parameter int unsigned RTC_FAST  = 0,         // 1 (the bench only): the RTC's seconds 64 x faster
-	parameter int unsigned STO_UNIT = CPU_HZ / 16000   // the 53C810's selection timeout unit (the bench: shorter)
+	parameter int unsigned STO_UNIT = BUS_HZ / 16000  // 53C810 selection timeout unit in clk_bus
 )
 (
-	input  logic         clk,             // the CPU's clock
-	input  logic         reset,           // in the CPU's clock
+	input  logic         clk,             // CPU clock (clk_cpu: 66.7..133.3 MHz)
+	input  logic         reset,           // active-high reset in clk_cpu
+	input  logic         clk_bus,         // planar bus clock (fixed 60.0 MHz)
+	input  logic         reset_bus,       // active-high reset in clk_bus
+	input  logic         pll_pause_req,   // live PLL C1 reconfig pause request (async, 2-FF synced)
+	output logic         pll_pause_ack,   // CPU bus-quiescent acknowledge (in clk_cpu)
 	input  logic [31:0]  reset_pc,
-	input  logic [8:0]   simm_cfg,        // the SIMM pairs (IBMRS6K7248_machine)
-	input  logic [4:0]   rom_at,
-	input  logic         rom_512k,
-	input  logic [7:0]   planar_id,
+	input  logic [8:0]   simm_cfg,        // SIMM pairs (in clk_bus)
+	input  logic [4:0]   rom_at,          // ROM offset (in clk_bus)
+	input  logic         rom_512k,        // 512 KB ROM flag (in clk_bus)
+	input  logic [7:0]   planar_id,       // planar ID at port 0852 (in clk_bus)
 
-	// memory, in the memory's clock, by SDRAM offset
+	// memory, in the memory's clock (clk_b = 100 MHz), by SDRAM offset
 	input  logic         clk_b,
 	input  logic         reset_b,
 	output logic         b_req,
@@ -50,14 +46,12 @@ module IBMRS6K7248_system
 	input  logic         b_ack,
 	input  logic [255:0] b_rdata,
 
-	// the keyboard and mouse (hps_io's, in any clock: synchronised inside),
-	// the RTC's starting time (rtc_set a pulse in this clock), the speaker,
-	// the 8042's reset line (a pulse)
+	// keyboard/mouse (synced inside machine), RTC set pulse (in clk_bus), speaker, audio (in clk_bus)
 	input  logic [10:0]  ps2_key,
 	input  logic [24:0]  ps2_mouse,
 	input  logic         rtc_set,
 	input  logic [55:0]  rtc_time,
-	// the RTC's maintenance port (IBMRS6K7248_nvsave), in clk
+	// RTC maintenance port (IBMRS6K7248_nvsave), in clk_bus
 	input  logic [12:0]  nv_m_addr,
 	input  logic         nv_m_we,
 	input  logic [7:0]   nv_m_wdata,
@@ -65,9 +59,9 @@ module IBMRS6K7248_system
 	output logic         nv_m_ok,
 	output logic [7:0]   nv_wr_seq,
 	output logic         speaker,
-	output logic [15:0]  aud_l,                   // the CS4232's codec and Sound Blaster, signed, in clk
+	output logic [15:0]  aud_l,           // CS4232 codec and Sound Blaster, signed, in clk_bus
 	output logic [15:0]  aud_r,
-	// its FM chip's ports (the top's), the joystick port's sticks, the MPU-401's MIDI (see IBMRS6K7248_machine)
+	// FM synth ports, joystick, MIDI (in clk_bus)
 	output logic         fm_cs,
 	output logic         fm_we,
 	output logic [1:0]   fm_a,
@@ -80,7 +74,7 @@ module IBMRS6K7248_system
 	input  logic [15:0]  ana2,
 	output logic         midi_tx,
 	input  logic         midi_rx,
-	// the floppy image (IBMRS6K7248_fdimg): present, read-only, its sectors, mounted; a sector asked and answered
+	// floppy image (IBMRS6K7248_fdimg), in clk_bus
 	input  logic         fd_in,
 	input  logic         fd_ro,
 	input  logic [12:0]  fd_blocks,
@@ -101,9 +95,7 @@ module IBMRS6K7248_system
 	input  logic         com1_cts_n,
 	output logic         com1_rts_n,
 
-	// the S3's VRAM in DDR3 (the framework's DDRAM port) and its picture, in the memory's clock
-	// (shared: the S3's picture side, and the Ethernet mailbox at ARM physical 1FF0_0000;
-	// net_on, the OSD's network not None, asynchronous)
+	// S3 VRAM in DDR3 (DDRAM port) and video scanout, in clk_b
 	input  logic         net_on,
 	input  logic         ddr_busy,
 	output logic [7:0]   ddr_burstcnt,
@@ -123,8 +115,7 @@ module IBMRS6K7248_system
 	output logic         vid_hblank,
 	output logic         vid_vblank,
 
-	// the SCSI devices' images (hps_io block devices 0-2: disk ID 0, disk ID 1,
-	// CD-ROM ID 3), 8-bit; img_* quasi-static, sd_* in the memory's clock
+	// SCSI block devices 0-2 (hps_io), sd_* in clk_b
 	input  logic [2:0]   img_present,
 	input  logic [31:0]  img_blocks [3],
 	output logic [31:0]  sd_lba [3],
@@ -139,7 +130,7 @@ module IBMRS6K7248_system
 	input  logic         cd_change,
 	output logic         scsi_activity,
 
-	// the machine's device accesses (see IBMRS6K7248_machine)
+	// device accesses (in clk_bus)
 	output logic         io_ev,
 	output logic         io_we,
 	output logic         io_stub,
@@ -149,7 +140,7 @@ module IBMRS6K7248_system
 	output logic [31:0]  io_wdata,
 	output logic [31:0]  io_rdata,
 
-	// the CPU's retirement trace (see DSPPC604)
+	// CPU retirement trace (in clk)
 	output logic         trace_valid,
 	output logic         trace_last,
 	output logic [31:0]  trace_pc,
@@ -165,7 +156,7 @@ module IBMRS6K7248_system
 	output logic [31:2]  trace_daddr
 );
 
-// the PCnet's wire side (IBMRS6K7248_machine to IBMRS6K7248_enetbox), and the picture side's DDRAM port (va_*)
+// PCnet wire side (clk_bus -> enetbox) and video DDRAM port (va_*)
 logic         en_tx_pend, en_tx_done, en_rx_free, en_rx_we, en_rx_post, en_padr_ok;
 logic [10:0]  en_tx_len, en_tx_a, en_rx_a, en_rx_len;
 logic [7:0]   en_tx_q, en_rx_d;
@@ -176,32 +167,95 @@ logic         va_busy, va_dout_ready, va_rd, va_we;
 logic [7:0]   va_burstcnt, va_be;
 logic [28:0]  va_addr;
 logic [63:0]  va_dout, va_din;
+
+// CPU-side bus/snoop/irq/tb signals (in clk)
 logic         c_req, c_we, c_line, c_ack;
 logic [31:2]  c_addr;
 logic [3:0]   c_be;
 logic [255:0] c_wdata, c_rdata;
+logic         cpu_ext_irq, cpu_tb_tick;
+logic         cpu_snoop_req, cpu_snoop_we, cpu_snoop_ack;
+logic [31:5]  cpu_snoop_addr;
+
+// Bus-side CPU/snoop/irq/tb signals (in clk_bus)
+logic         bus_c_req, bus_c_we, bus_c_line, bus_c_ack;
+logic [31:2]  bus_c_addr;
+logic [3:0]   bus_c_be;
+logic [255:0] bus_c_wdata, bus_c_rdata;
+logic         bus_ext_irq, bus_tb_tick;
+logic         bus_snoop_req, bus_snoop_we, bus_snoop_ack;
+logic [31:5]  bus_snoop_addr;
+
+// Planar memory port (in clk_bus -> DSPPC604_memcdc -> clk_b)
 logic         m_req, m_we, m_line, m_ack;
 logic [31:2]  m_addr;
 logic [3:0]   m_be;
 logic [255:0] m_wdata, m_rdata;
-logic         ext_irq, tb_tick;
-logic         snoop_req, snoop_we, snoop_ack;
-logic [31:5]  snoop_addr;
-// the 53C810's SCSI bus
+
+// 53C810 SCSI bus (in clk_bus)
 logic         sb_sel, sb_sel_atn, sb_sel_done, sb_sel_fail, sb_bsy, sb_req, sb_ack, sb_ackhold, sb_atn, sb_rst;
 logic [2:0]   sb_sel_id, sb_phase;
 logic [7:0]   sb_tdata, sb_idata;
+logic [15:0]  card_l, card_r;
 
-// (from a register: it fans out to every register of the CPU)
+// Registered domain resets
 logic         cpu_reset = 1'b1;
 always_ff @(posedge clk) cpu_reset <= reset;
 
+logic         bus_reset = 1'b1;
+always_ff @(posedge clk_bus) bus_reset <= reset_bus;
+
+// ---- Live PLL C1 reconfig pause gate (in clk) ------------------------------
+// Drains any in-flight CPU bus request and DMA snoop before asserting
+// pll_pause_ack, then holds off new bus_cdc launches until pll_pause_req drops.
+(* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON" *)
+logic         pause_req_s1, pause_req_s2;
+logic         pause_gate;
+logic         c_inflight;
+logic         snoop_inflight;
+
+wire          cdc_c_req         = c_req & ~pause_gate;
+wire          cpu_snoop_req_g   = cpu_snoop_req & ~pause_gate;
+wire          cpu_snoop_ack_g   = cpu_snoop_ack & ~pause_gate;
+
+always_ff @(posedge clk) begin
+	pause_req_s1 <= pll_pause_req;
+	pause_req_s2 <= pause_req_s1;
+	if (cpu_reset) begin
+		c_inflight     <= 1'b0;
+		snoop_inflight <= 1'b0;
+		pause_gate     <= pause_req_s2;
+		pll_pause_ack  <= pause_req_s2;
+	end else begin
+		if (c_ack) c_inflight <= 1'b0;
+		else if (~c_inflight & cdc_c_req) c_inflight <= 1'b1;
+
+		if (cpu_snoop_ack_g) snoop_inflight <= 1'b0;
+		else if (~snoop_inflight & cpu_snoop_req_g) snoop_inflight <= 1'b1;
+
+		if (!pause_req_s2) begin
+			pause_gate    <= 1'b0;
+			pll_pause_ack <= 1'b0;
+		end else if (!pause_gate) begin
+			if (!c_inflight && !snoop_inflight && !c_ack && !cdc_c_req && !cpu_snoop_req_g) begin
+				pause_gate    <= 1'b1;
+				pll_pause_ack <= 1'b1;
+			end else if (!c_inflight && !snoop_inflight && !c_ack) begin
+				// Block the next cycle's launch first, then acknowledge once idle
+				pause_gate <= 1'b1;
+			end
+		end else begin
+			pll_pause_ack <= 1'b1;
+		end
+	end
+end
+
 DSPPC604 #(.PERF(PERF), .LE_MODE(LE_MODE)) cpu (
 	.clk, .reset(cpu_reset), .reset_pc,
-	.ext_irq, .tb_tick,
+	.ext_irq(cpu_ext_irq), .tb_tick(cpu_tb_tick),
 	.mem_req(c_req), .mem_we(c_we), .mem_line(c_line), .mem_addr(c_addr), .mem_be(c_be),
 	.mem_wdata(c_wdata), .mem_ack(c_ack), .mem_rdata(c_rdata),
-	.snoop_req, .snoop_we, .snoop_addr, .snoop_ack,
+	.snoop_req(cpu_snoop_req_g), .snoop_we(cpu_snoop_we), .snoop_addr(cpu_snoop_addr), .snoop_ack(cpu_snoop_ack),
 	.trace_valid, .trace_last, .trace_pc, .trace_insn, .trace_fold(), .trace_fold_insn(),
 	.trace_reg2_we(), .trace_reg2_idx(), .trace_reg2_val(), .trace_reg_we, .trace_reg_idx, .trace_reg_val,
 	.trace_cr(), .trace_xer(), .trace_lr, .trace_ctr, .trace_fpscr(), .trace_msr,
@@ -209,7 +263,49 @@ DSPPC604 #(.PERF(PERF), .LE_MODE(LE_MODE)) cpu (
 	.perf_cnt(), .dbg_ev(), .dbg_rec()
 );
 
-// the S3's VRAM port and its picture side's values (below)
+// Async CPU (clk) <-> Planar Bus (clk_bus = 60 MHz) bridge
+IBMRS6K7248_bus_cdc #(
+	.BEW        (4),
+	.BUS_HZ     (BUS_HZ),
+	.TB_HZ      (TB_HZ),
+	.INT_TB_NCO (1'b0)
+) bus_cdc (
+	.clk_cpu        (clk),
+	.reset_cpu      (cpu_reset),
+	.c_req          (cdc_c_req),
+	.c_we           (c_we),
+	.c_line         (c_line),
+	.c_addr         (c_addr),
+	.c_be           (c_be),
+	.c_wdata        (c_wdata),
+	.c_ack          (c_ack),
+	.c_rdata        (c_rdata),
+	.cpu_snoop_req  (cpu_snoop_req),
+	.cpu_snoop_we   (cpu_snoop_we),
+	.cpu_snoop_addr (cpu_snoop_addr),
+	.cpu_snoop_ack  (cpu_snoop_ack_g),
+	.cpu_ext_irq    (cpu_ext_irq),
+	.cpu_tb_tick    (cpu_tb_tick),
+
+	.clk_bus        (clk_bus),
+	.reset_bus      (bus_reset),
+	.bus_c_req      (bus_c_req),
+	.bus_c_we       (bus_c_we),
+	.bus_c_line     (bus_c_line),
+	.bus_c_addr     (bus_c_addr),
+	.bus_c_be       (bus_c_be),
+	.bus_c_wdata    (bus_c_wdata),
+	.bus_c_ack      (bus_c_ack),
+	.bus_c_rdata    (bus_c_rdata),
+	.bus_snoop_req  (bus_snoop_req),
+	.bus_snoop_we   (bus_snoop_we),
+	.bus_snoop_addr (bus_snoop_addr),
+	.bus_snoop_ack  (bus_snoop_ack),
+	.bus_ext_irq    (bus_ext_irq),
+	.bus_tb_tick    (bus_tb_tick)
+);
+
+// S3 VRAM port (in clk_bus) and video mode registers
 logic         v_req, v_we, v_ack;
 logic [20:2]  v_addr;
 logic [3:0]   v_be;
@@ -234,16 +330,23 @@ logic [31:2]  vb_addr;
 logic [3:0]   vb_be;
 logic [255:0] vb_wdata, vb_rdata;
 logic [255:0] v_rdata_w;
-logic [15:0]  card_l, card_r;                 // the audio card's
 
-IBMRS6K7248_machine #(.CPU_HZ(CPU_HZ), .TB_HZ(TB_HZ), .LE_MODE(LE_MODE), .UART_FAST(UART_FAST), .RTC_FAST(RTC_FAST), .STO_UNIT(STO_UNIT)) machine (
-	.clk, .reset, .simm_cfg, .rom_at, .rom_512k, .planar_id,
-	.c_req, .c_we, .c_line, .c_addr, .c_be, .c_wdata, .c_ack, .c_rdata,
+IBMRS6K7248_machine #(
+	.CPU_HZ    (BUS_HZ),
+	.TB_HZ     (TB_HZ),
+	.LE_MODE   (LE_MODE),
+	.UART_FAST (UART_FAST),
+	.RTC_FAST  (RTC_FAST),
+	.STO_UNIT  (STO_UNIT)
+) machine (
+	.clk(clk_bus), .reset(bus_reset), .simm_cfg, .rom_at, .rom_512k, .planar_id,
+	.c_req(bus_c_req), .c_we(bus_c_we), .c_line(bus_c_line), .c_addr(bus_c_addr),
+	.c_be(bus_c_be), .c_wdata(bus_c_wdata), .c_ack(bus_c_ack), .c_rdata(bus_c_rdata),
 	.m_req, .m_we, .m_line, .m_addr, .m_be, .m_wdata, .m_ack, .m_rdata,
-	.snoop_req, .snoop_we, .snoop_addr, .snoop_ack,
+	.snoop_req(bus_snoop_req), .snoop_we(bus_snoop_we), .snoop_addr(bus_snoop_addr), .snoop_ack(bus_snoop_ack),
 	.sb_sel, .sb_sel_id, .sb_sel_atn, .sb_sel_done, .sb_sel_fail, .sb_bsy, .sb_req, .sb_phase, .sb_tdata,
 	.sb_ack, .sb_idata, .sb_ackhold, .sb_atn, .sb_rst,
-	.ext_irq, .tb_tick, .kbc_reset, .speaker, .aud_l(card_l), .aud_r(card_r),
+	.ext_irq(bus_ext_irq), .tb_tick(bus_tb_tick), .kbc_reset, .speaker, .aud_l(card_l), .aud_r(card_r),
 	.fm_cs, .fm_we, .fm_a, .fm_wdata, .fm_rdata, .fm_vol, .joy1, .joy2, .ana1, .ana2, .midi_tx, .midi_rx,
 	.fd_in, .fd_ro, .fd_blocks, .fd_mounted, .fd_req, .fd_we, .fd_lba, .fd_ack, .fd_buf_a, .fd_buf_q, .fd_buf_we, .fd_buf_d,
 	.hd_present(img_present[0]), .hd_blocks(img_blocks[0]),
@@ -259,10 +362,10 @@ IBMRS6K7248_machine #(.CPU_HZ(CPU_HZ), .TB_HZ(TB_HZ), .LE_MODE(LE_MODE), .UART_F
 	.io_ev, .io_we, .io_stub, .io_ncr, .io_addr, .io_be, .io_wdata, .io_rdata
 );
 
-// ---- the SCSI devices ----------------------------------------------------------------------
-logic signed [15:0] cd_l, cd_r;               // the CD's (IBMRS6K7248_CDAUDIO; else 0)
-IBMRS6K7248_scsitgt #(.CLK_HZ(CPU_HZ)) scsi (
-	.clk, .rst(reset), .clk_h(clk_b),
+// ---- SCSI targets (in clk_bus, hps_io side in clk_b) -----------------------
+logic signed [15:0] cd_l, cd_r;
+IBMRS6K7248_scsitgt #(.CLK_HZ(BUS_HZ)) scsi (
+	.clk(clk_bus), .rst(bus_reset), .clk_h(clk_b),
 	.sel(sb_sel), .sel_id(sb_sel_id), .sel_atn(sb_sel_atn), .sel_done(sb_sel_done), .sel_fail(sb_sel_fail),
 	.bsy(sb_bsy), .req(sb_req), .phase(sb_phase), .tdata(sb_tdata),
 	.ack(sb_ack), .idata(sb_idata), .ackhold(sb_ackhold), .atn(sb_atn), .brst(sb_rst),
@@ -272,9 +375,7 @@ IBMRS6K7248_scsitgt #(.CLK_HZ(CPU_HZ)) scsi (
 );
 
 `ifdef IBMRS6K7248_CDAUDIO
-// the CD's audio with the card's, as the 7248's CD drive's line out goes into the CS4232's
-// AUX input (no mixer control modelled for it): summed, saturated
-always_ff @(posedge clk) begin
+always_ff @(posedge clk_bus) begin
 	logic signed [16:0] l, r;
 	l = 17'($signed(card_l)) + 17'(cd_l);
 	r = 17'($signed(card_r)) + 17'(cd_r);
@@ -287,11 +388,11 @@ assign aud_r = card_r;
 wire unused_cd = &{1'b0, cd_l, cd_r};
 `endif
 
-// ---- the S3's VRAM: its port across to the memory's clock, then DDR3 and the scan-out ----
+// ---- S3 VRAM port (clk_bus -> clk_b) & video scanout -----------------------
 assign v_rdata = v_rdata_w[31:0];
 
 DSPPC604_memcdc vcdc (
-	.clk_a(clk), .reset_a(reset),
+	.clk_a(clk_bus), .reset_a(bus_reset),
 	.a_req(v_req), .a_we(v_we), .a_line(1'b0), .a_addr({11'd0, v_addr}), .a_be(v_be), .a_wdata({224'd0, v_wdata}),
 	.a_ack(v_ack), .a_rdata(v_rdata_w),
 	.clk_b, .reset_b,
@@ -317,14 +418,14 @@ IBMRS6K7248_s3video s3video (
 );
 
 DSPPC604_memcdc cdc (
-	.clk_a(clk), .reset_a(reset),
+	.clk_a(clk_bus), .reset_a(bus_reset),
 	.a_req(m_req), .a_we(m_we), .a_line(m_line), .a_addr(m_addr), .a_be(m_be), .a_wdata(m_wdata),
 	.a_ack(m_ack), .a_rdata(m_rdata),
 	.clk_b, .reset_b,
 	.b_req, .b_we, .b_line, .b_addr, .b_be, .b_wdata, .b_ack, .b_rdata
 );
 
-// ---- the PCnet's wire: the Ethernet mailbox in DDR3, beside the picture side on the DDRAM port ----
+// ---- PCnet HPS DDR3 mailbox & DDRAM arbiter (in clk_b) ---------------------
 logic         nb_req, nb_we, nb_ack;
 logic [12:0]  nb_addr;
 logic [63:0]  nb_wdata, nb_rdata;
@@ -340,12 +441,11 @@ IBMRS6K7248_enetbox enetbox (
 	.nb_req, .nb_we, .nb_addr, .nb_wdata, .nb_ack, .nb_rdata
 );
 `else
-// (a LITE build: no PCnet, so no mailbox: the DDRAM port is the picture side's alone)
 assign en_tx_a = '0;  assign en_tx_done = 1'b0;  assign en_rx_we = 1'b0;  assign en_rx_a = '0;  assign en_rx_d = '0;
 assign en_rx_post = 1'b0;  assign en_rx_len = '0;  assign en_rx_hash = '0;  assign en_aprom_mac = '0;
 assign nb_req = 1'b0;  assign nb_we = 1'b0;  assign nb_addr = '0;  assign nb_wdata = '0;
 `endif
-// the picture side's port (va_*) and the mailbox's on the DDRAM port
+
 IBMRS6K7248_ddrarb ddrarb (
 	.clk(clk_b), .reset(reset_b),
 	.a_busy(va_busy), .a_burstcnt(va_burstcnt), .a_addr(va_addr), .a_dout(va_dout), .a_dout_ready(va_dout_ready),
