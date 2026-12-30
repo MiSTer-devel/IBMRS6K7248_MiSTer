@@ -108,6 +108,7 @@ logic [7:0]  lo [64];                 // each register's low byte, until its hig
 // the position a command leaves (from the engine below)
 logic        upd;
 logic [11:0] upd_x, upd_y;
+wire         hi_half;
 
 always_ff @(posedge clk) begin
 	if (upd) begin cur_x <= {4'd0, upd_x}; cur_y <= {4'd0, upd_y}; end
@@ -162,7 +163,7 @@ always_ff @(posedge clk) begin
 	end
 end
 // a colour register's write goes to its high half at 32 bits a pixel with RSF
-wire hi_half   = psz == 2'd2 && mult_misc[4];
+assign hi_half   = psz == 2'd2 && mult_misc[4];
 wire start_cmd = r_we & r_hi & (r_idx == 6'h26) & ~busy;    // 9AE9: a command
 wire start_ssv = r_we & r_hi & (r_idx == 6'h27) & ~busy;    // 9EE9: two short-stroke vectors
 
