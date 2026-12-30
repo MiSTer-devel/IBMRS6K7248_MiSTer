@@ -1,36 +1,26 @@
-// MacPPC7300: three outputs (see pll.v): video 20 MHz, the CPU, memory 100 MHz,
-// from a 700 MHz VCO (M 14, N 1; C = 35, the CPU's, 7), reconfigurable: the
-// counters as Quartus 17.0's altera_pll generates them for 20 / 70 / 100 MHz with
-// reconfiguration on. CPU_MHZ is the CPU clock the build is analysed at, 70
-// (C 10) or 100 (C 7); MacPPC7300.sv rewrites the CPU's counter through pll_cfg
-// for the OSD's other speed. At 100 Quartus merges the CPU's counter with the
-// memory clock's (both C 7), and the rewrite would then move the memory clock too.
+// Cyclone V reconfigurable fPLL: 1200.0 MHz VCO (50.0 MHz refclk * M=24, N=1 bypassed).
+//   outclk_0 (clk_bus): 60.000000 MHz  (C0 = 20: hi=10, lo=10, odd=false)
+//   outclk_1 (clk_cpu): 1200 / CPU_DIV (default C1 = 11 -> 109.090909 MHz: hi=6, lo=5, odd=true)
+//   outclk_2 (clk_mem): 100.000000 MHz (C2 = 12: hi=6, lo=6, odd=false)
+// Default C1=11 is kept distinct from C2=12 so Quartus never merges outclk_1 and outclk_2,
+// allowing live AN-661 pll_cfg updates to C1 without disturbing clk_bus or clk_mem.
 `timescale 1ns/10ps
-module  pll_0002 #(
-	parameter CPU_MHZ = 100
+module pll_0002 #(
+	parameter CPU_DIV = 11
 ) (
-
-	// interface 'refclk'
-	input wire refclk,
-
-	// interface 'reset'
-	input wire rst,
-
-	// interfaces 'outclk0' to 'outclk2'
-	output wire outclk_0,
-	output wire outclk_1,
-	output wire outclk_2,
-
-	// interface 'locked'
-	output wire locked,
-
-	// interfaces 'reconfig_to_pll' and 'reconfig_from_pll'
+	input  wire        refclk,
+	input  wire        rst,
+	output wire        outclk_0,
+	output wire        outclk_1,
+	output wire        outclk_2,
+	output wire        locked,
 	input  wire [63:0] reconfig_to_pll,
 	output wire [63:0] reconfig_from_pll
 );
 
-	localparam FAST = CPU_MHZ == 100;
-	localparam V900 = CPU_MHZ == 90;             // the 90 MHz build: a 900 MHz VCO (M 18), memory 100 = 900 / 9
+	localparam integer C1_LO  = CPU_DIV / 2;
+	localparam integer C1_HI  = CPU_DIV - C1_LO;
+	localparam         C1_ODD = ((CPU_DIV % 2) != 0);
 
 	altera_pll #(
 		.fractional_vco_multiplier("false"),
@@ -39,10 +29,17 @@ module  pll_0002 #(
 		.pll_dsm_out_sel("1st_order"),
 		.operation_mode("direct"),
 		.number_of_clocks(3),
-		.output_clock_frequency0("20.000000 MHz"),
+		.output_clock_frequency0("60.000000 MHz"),
 		.phase_shift0("0 ps"),
 		.duty_cycle0(50),
-		.output_clock_frequency1(FAST ? "100.000000 MHz" : V900 ? "90.000000 MHz" : CPU_MHZ == 50 ? "50.000000 MHz" : CPU_MHZ == 58 ? "58.333333 MHz" : "70.000000 MHz"),
+		.output_clock_frequency1(
+			(CPU_DIV == 9)  ? "133.333333 MHz" :
+			(CPU_DIV == 10) ? "120.000000 MHz" :
+			(CPU_DIV == 11) ? "109.090909 MHz" :
+			(CPU_DIV == 12) ? "100.000000 MHz" :
+			(CPU_DIV == 15) ? "80.000000 MHz"  :
+			(CPU_DIV == 18) ? "66.666667 MHz"  :
+			                  "109.090909 MHz"),
 		.phase_shift1("0 ps"),
 		.duty_cycle1(50),
 		.output_clock_frequency2("100.000000 MHz"),
@@ -65,35 +62,35 @@ module  pll_0002 #(
 		.output_clock_frequency17("0 MHz"),  .phase_shift17("0 ps"), .duty_cycle17(50),
 		.pll_type("Cyclone V"),
 		.pll_subtype("Reconfigurable"),
-		.m_cnt_hi_div(V900 ? 9 : 7),
-		.m_cnt_lo_div(V900 ? 9 : 7),
+		.m_cnt_hi_div(12),
+		.m_cnt_lo_div(12),
 		.n_cnt_hi_div(256),
 		.n_cnt_lo_div(256),
 		.m_cnt_bypass_en("false"),
 		.n_cnt_bypass_en("true"),
 		.m_cnt_odd_div_duty_en("false"),
 		.n_cnt_odd_div_duty_en("false"),
-		.c_cnt_hi_div0(V900 ? 23 : 18),
-		.c_cnt_lo_div0(V900 ? 22 : 17),
+		.c_cnt_hi_div0(10),
+		.c_cnt_lo_div0(10),
 		.c_cnt_prst0(1),
 		.c_cnt_ph_mux_prst0(0),
 		.c_cnt_in_src0("ph_mux_clk"),
 		.c_cnt_bypass_en0("false"),
-		.c_cnt_odd_div_duty_en0("true"),
-		.c_cnt_hi_div1(FAST ? 4 : V900 ? 5 : CPU_MHZ == 50 ? 7 : CPU_MHZ == 58 ? 6 : 5),   // C: 7 (100 MHz), 10 (70), 12 (58.3), 14 (50) of the 700 MHz VCO
-		.c_cnt_lo_div1(FAST ? 3 : V900 ? 5 : CPU_MHZ == 50 ? 7 : CPU_MHZ == 58 ? 6 : 5),
+		.c_cnt_odd_div_duty_en0("false"),
+		.c_cnt_hi_div1(C1_HI),
+		.c_cnt_lo_div1(C1_LO),
 		.c_cnt_prst1(1),
 		.c_cnt_ph_mux_prst1(0),
 		.c_cnt_in_src1("ph_mux_clk"),
 		.c_cnt_bypass_en1("false"),
-		.c_cnt_odd_div_duty_en1(FAST ? "true" : "false"),
-		.c_cnt_hi_div2(V900 ? 5 : 4),
-		.c_cnt_lo_div2(V900 ? 4 : 3),
+		.c_cnt_odd_div_duty_en1(C1_ODD ? "true" : "false"),
+		.c_cnt_hi_div2(6),
+		.c_cnt_lo_div2(6),
 		.c_cnt_prst2(1),
 		.c_cnt_ph_mux_prst2(0),
 		.c_cnt_in_src2("ph_mux_clk"),
 		.c_cnt_bypass_en2("false"),
-		.c_cnt_odd_div_duty_en2("true"),
+		.c_cnt_odd_div_duty_en2("false"),
 		.c_cnt_hi_div3(1),  .c_cnt_lo_div3(1),  .c_cnt_prst3(1),  .c_cnt_ph_mux_prst3(0),  .c_cnt_in_src3("ph_mux_clk"),  .c_cnt_bypass_en3("true"),  .c_cnt_odd_div_duty_en3("false"),
 		.c_cnt_hi_div4(1),  .c_cnt_lo_div4(1),  .c_cnt_prst4(1),  .c_cnt_ph_mux_prst4(0),  .c_cnt_in_src4("ph_mux_clk"),  .c_cnt_bypass_en4("true"),  .c_cnt_odd_div_duty_en4("false"),
 		.c_cnt_hi_div5(1),  .c_cnt_lo_div5(1),  .c_cnt_prst5(1),  .c_cnt_ph_mux_prst5(0),  .c_cnt_in_src5("ph_mux_clk"),  .c_cnt_bypass_en5("true"),  .c_cnt_odd_div_duty_en5("false"),
@@ -112,7 +109,7 @@ module  pll_0002 #(
 		.pll_vco_div(1),
 		.pll_cp_current(20),
 		.pll_bwctrl(4000),
-		.pll_output_clk_frequency(V900 ? "900.0 MHz" : "700.0 MHz"),
+		.pll_output_clk_frequency("1200.0 MHz"),
 		.pll_fractional_division("1"),
 		.mimic_fbclk_type("none"),
 		.pll_fbclk_mux_1("glb"),
@@ -120,13 +117,14 @@ module  pll_0002 #(
 		.pll_m_cnt_in_src("ph_mux_clk"),
 		.pll_slf_rst("true")
 	) altera_pll_i (
-		.rst	(rst),
-		.outclk	({outclk_2, outclk_1, outclk_0}),
-		.locked	(locked),
-		.reconfig_to_pll	(reconfig_to_pll),
-		.fboutclk	( ),
-		.fbclk	(1'b0),
-		.refclk	(refclk),
-		.reconfig_from_pll	(reconfig_from_pll)
+		.rst               (rst),
+		.outclk            ({outclk_2, outclk_1, outclk_0}),
+		.locked            (locked),
+		.reconfig_to_pll   (reconfig_to_pll),
+		.fboutclk          ( ),
+		.fbclk             (1'b0),
+		.refclk            (refclk),
+		.reconfig_from_pll (reconfig_from_pll)
 	);
+
 endmodule
