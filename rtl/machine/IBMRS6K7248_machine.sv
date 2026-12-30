@@ -617,7 +617,7 @@ wire        ide_planar = planar_id[7:2] == 6'b111100;
 // ---- the NCR 53C810 (PCI device 16): its registers at BAR0 in PCI I/O space, and at BAR1 in PCI
 // memory space (NT's symc810.sys uses that one only) -----------------------------------------------
 wire         s_pciio = p_a[31:30] == 2'b10 && !s_pcicf && !s_iack;      // 80000000-BF7FFFFF less the above
-logic        ncr_io_on, ncr_mem_on;
+logic        ncr_io_on, ncr_mem_on, n_rst;
 logic [31:8] ncr_io_base, ncr_mem_base;
 wire         ncr_hit = (s_pciio && ncr_io_on && ncr_io_base == {2'b00, ia[29:8]}) ||
                        (s_pcimem && ncr_mem_on && ncr_mem_base == {2'b00, p_a[29:8]});
@@ -635,7 +635,7 @@ IBMRS6K7248_ncr810 #(.STO_UNIT(STO_UNIT)) ncr810 (
 	.dm_ack(ncr_dm_ack), .dm_err, .dm_rdata,
 	.sb_sel(n_sel), .sb_sel_id(n_sel_id), .sb_sel_atn(n_sel_atn), .sb_sel_done(n_sel_done), .sb_sel_fail(n_sel_fail),
 	.sb_bsy(n_bsy), .sb_req(n_req), .sb_phase, .sb_tdata,
-	.sb_ack(n_ack), .sb_idata(n_idata), .sb_ackhold(n_ackhold), .sb_atn(n_atn), .sb_rst
+	.sb_ack(n_ack), .sb_idata(n_idata), .sb_ackhold(n_ackhold), .sb_atn(n_atn), .sb_rst(n_rst)
 );
 
 // ---- the 850's IDE, as a real 850 has it: the hard disk (IBMRS6K7248_idehd, the OSD's disk 0 image) the
@@ -662,9 +662,9 @@ logic [7:0]  at_idata, hd_idata;
 logic [31:0] hd_q;
 wire         i_own = at_own | hd_own;
 always_ff @(posedge clk) begin
-	if (!i_own && at_want && !sb_bsy && !n_sel) at_own <= 1'b1;
+	if (!i_own && at_want && !sb_bsy && !n_sel && !n_rst) at_own <= 1'b1;
 	else if (at_own && !at_want && !sb_bsy) at_own <= 1'b0;
-	if (!i_own && !at_want && hd_want && !sb_bsy && !n_sel) hd_own <= 1'b1;
+	if (!i_own && !at_want && hd_want && !sb_bsy && !n_sel && !n_rst) hd_own <= 1'b1;
 	else if (hd_own && !hd_want && !sb_bsy) hd_own <= 1'b0;
 	if (reset) begin at_own <= 1'b0; hd_own <= 1'b0; end
 end
@@ -699,6 +699,7 @@ assign sb_ack     = at_own ? at_ack    : hd_own ? hd_ack    : n_ack;
 assign sb_idata   = at_own ? at_idata  : hd_own ? hd_idata  : n_idata;
 assign sb_ackhold = i_own  ? 1'b0      : n_ackhold;
 assign sb_atn     = i_own  ? 1'b0      : n_atn;
+assign sb_rst     = i_own  ? 1'b0      : n_rst;
 assign n_sel_done = !i_own & sb_sel_done;
 assign n_sel_fail = !i_own & (sb_sel_fail | hd_hide_fail);
 assign n_bsy      = !i_own & sb_bsy;
@@ -720,7 +721,7 @@ wire         hd_selected = 1'b0;
 wire  [1:0]  r838 = 2'b00;
 wire         r838_hit = 1'b0;
 assign sb_sel = n_sel;  assign sb_sel_id = n_sel_id;  assign sb_sel_atn = n_sel_atn;  assign sb_ack = n_ack;
-assign sb_idata = n_idata;  assign sb_ackhold = n_ackhold;  assign sb_atn = n_atn;
+assign sb_idata = n_idata;  assign sb_ackhold = n_ackhold;  assign sb_atn = n_atn;  assign sb_rst = n_rst;
 assign n_sel_done = sb_sel_done;  assign n_sel_fail = sb_sel_fail;  assign n_bsy = sb_bsy;  assign n_req = sb_req;
 `endif
 
@@ -912,7 +913,12 @@ end
 // the request lines: COM1's INTR as a PC board gates it, with OUT2
 // IRQ 15: every PCI device's interrupt (Carolina's routing): the S3's and the 53C810's
 // IRQ 13: the scatter/gather's list ends; IRQ 5: the codec, the Sound Blaster, the MPU-401
-assign irq = {s3_irq | ncr_irq | pcn_irq, 1'b0, sg_irq | (|r838), irq12, 3'b000, irq8, 2'b00, aud_irq | sb_irq | mpu_irq, com1_irq & com1_out2, com2_irq & com2_out2, 1'b0, irq1, irq0} | (16'(irq6) << 6);
+wire  [2:0]  irq13_src = {sg_irq, r838};
+logic [2:0]  irq13_src_q;
+always_ff @(posedge clk) irq13_src_q <= reset ? 3'd0 : irq13_src;
+wire         irq13_retrig = (|irq13_src_q) && (|(irq13_src & ~irq13_src_q) || |(irq13_src_q & ~irq13_src));
+wire         irq13_line   = (|irq13_src) & ~irq13_retrig;
+assign irq = {s3_irq | ncr_irq | pcn_irq, 1'b0, irq13_line, irq12, 3'b000, irq8, 2'b00, aud_irq | sb_irq | mpu_irq, com1_irq & com1_out2, com2_irq & com2_out2, 1'b0, irq1, irq0} | (16'(irq6) << 6);
 
 // the planar ID, the SIMMs' presence detect
 wire        planar_hit = s_isa && bport == 16'h0852;
@@ -975,7 +981,7 @@ logic       q_iomap, q_atapi, q_atsec, q_838, q_atdp, q_atcmd;
 logic       q_com1, q_planar, q_pd, q_cf8, q_cfc, q_dev0, q_dev11, q_fcio, q_pcicf, q_iack, q_dev16, q_ncr, q_dev12, q_pcn;
 // the byte-wide ISA devices (a byte lane each access: wider accesses are split for them)
 assign      q_byte    = q_com1 | q_com2 | q_fdc | q_sio | q_pic | q_pit | q_kbc | q_rtc | q_ee | q_p92 | q_aud | q_sb |
-                        q_fm | q_mpu | q_joy | q_dma | q_planar | q_iomap | q_pd | q_fcio | q_838;
+                        q_fm | q_mpu | q_joy | q_dma | q_planar | q_iomap | q_pd | q_fcio | q_838 | (q_atapi & ~q_atdp);
 assign      q_lane_be = 4'b1000 >> q_lane;
 always_ff @(posedge clk) if (d_go) begin
 	q_com1  <= com1_hit;
