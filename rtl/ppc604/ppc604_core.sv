@@ -1399,12 +1399,12 @@ wire d2_advance       = d2_q.valid & d2_slot_ready & ~flush_q;
 wire d1_slot_ready    = ~d1_q.valid | d2_slot_ready;
 wire d1_advance       = d1_q.valid & d2_slot_ready & ~flush_q;
 
-wire ex_unit_done     = ex_q.pre_exc ? 1'b1 :
-                        ex_q.is_mul  ? (mul_st == 2'd2) :
-                        ex_q.is_div  ? (div_st & div_done) :
-                        ex_q.is_fpu  ? (fpu_st & fpu_resp_valid) :
-                        ex_q.is_fsys ? (((fsys_st == 2'd2) & fsys_resp_valid) | (fsys_st == 2'd3)) :
-                                       1'b1;
+// Flat parallel multi-cycle unit busy check (ex_q.pre_exc already clears is_mul/div/fpu/fsys in IS!)
+wire ex_unit_busy     = (ex_q.is_mul  & (mul_st != 2'd2)) |
+                        (ex_q.is_div  & ~(div_st & div_done)) |
+                        (ex_q.is_fpu  & ~(fpu_st & fpu_resp_valid)) |
+                        (ex_q.is_fsys & ~(((fsys_st == 2'd2) & fsys_resp_valid) | (fsys_st == 2'd3)));
+wire ex_unit_done     = ~ex_unit_busy;
 
 // Pure-FF d1_fast_free guarantees d1_slot_ready==1 with ZERO dc_d2_resp_valid feedback into EX/IS/FPU/L1D!
 wire d1_fast_free     = ~d1_q.valid | ~d2_q.valid | (~wb_stall_fast & ~d2_q.is_mem);
@@ -1623,8 +1623,9 @@ wire [63:0] wb_rd_val_eff     = wb_q.is_mffs   ? {32'hFFF8_0000, wb_fpscr} :
                                                  wb_q.rd_val;
 wire [3:0]  wb_cr_val_eff     = wb_q.is_mffs   ? wb_fpscr[31:28] : wb_q.cr_val;
 
-wire [31:0] wb_pc_eff = wb_q.valid ? wb_q.pc :
-                        flush_q    ? redir_pc_q :
+// Put flush_q FIRST so an async interrupt/MCHK on a flush cycle sees redir_pc_q (not flushed wb_q.pc)!
+wire [31:0] wb_pc_eff = flush_q    ? redir_pc_q :
+                        wb_q.valid ? wb_q.pc :
                         d2_q.valid ? d2_q.pc :
                         d1_q.valid ? d1_q.pc :
                         ex_q.valid ? ex_q.pc : last_next_pc_q;
@@ -1640,7 +1641,7 @@ ppc604_spr_pmu_wb u_spr_pmu_wb (
 	.sreset_req        (1'b0),
 	.mchk_req          (bus_mchk_err),
 	.mchk_cause        (4'b0100),
-	.wb_valid          (wb_spr_v_q),
+	.wb_valid          (wb_spr_v_q & ~flush_q),
 	.wb_first          (wb_q.first),
 	.wb_last           (wb_q.last),
 	.wb_pc             (wb_pc_eff),
@@ -1985,8 +1986,9 @@ assign is_pkt_snooped  = snoop_wb_wr_pkt(is_pkt, is_use_b_q, wb_gpr_fwd_v_q, wb_
 
 // Pure-FF 1-LUT6 conservative supersets of next-cycle older_*busy_q & older_* hazard flags!
 // Completely severs dc_d2_resp_valid, dc_ex_ready, ex_can_leave, d1_advance, d2_advance from older_*!
-wire [32:0] next_wr_sys_g_w = wb_spr_v_core_q ? wb_sys_gmask_q : 33'd0;
-wire [31:0] next_wr_sys_f_w = wb_spr_v_core_q ? wb_sys_fmask_q : 32'd0;
+wire wb_spr_v_live_w  = wb_spr_v_core_q & ~flush_q;
+wire [32:0] next_wr_sys_g_w = wb_spr_v_live_w ? wb_sys_gmask_q : 33'd0;
+wire [31:0] next_wr_sys_f_w = wb_spr_v_live_w ? wb_sys_fmask_q : 32'd0;
 
 wire next_older_syscr = ~flush_q & ((ex_q.valid & ex_q.is_sys_cr_wr)  | (d1_q.valid & d1_q.is_sys_cr_wr)  |
                                     (d2_q.valid & d2_q.is_sys_cr_wr)  | (wb_q.valid & wb_q.is_sys_cr_wr));
@@ -2159,16 +2161,14 @@ always_ff @(posedge clk) begin
 		pmu_ev_fpu_comp_q   <= wb_spr_commit_ok & wb_q.is_fpu;
 		pmu_ev_lwarx_q      <= wb_spr_commit_ok & wb_q.is_lwarx;
 
-		// Last committed/redirected PC tracker (simplified: wb_br_redir is subset of wb_spr_commit_ok & wb_q.last!)
-		if (wb_spr_redir_valid)
+		// Last committed/redirected PC tracker (wb_spr_redir_pc already equals wb_q.next_pc on non-exc/non-rfi!)
+		if (wb_spr_exc_taken | (wb_spr_commit_ok & wb_q.last))
 			last_next_pc_q <= wb_spr_redir_pc;
-		else if (wb_spr_commit_ok & wb_q.last)
-			last_next_pc_q <= wb_q.next_pc;
 
 		// Registered post-WB (WR) outputs (survive flush_q because already committed!)
-		// redir_pc_q updates unconditionally (only consumed when flush_q==1 -> zero ENA cone from wb_redir_now!)
+		// wb_spr_redir_pc directly provides exc_target / srr0 / wb_q.next_pc -> zero sys_refetch_op/wb_redir_now cone!
 		flush_q             <= wb_redir_now;
-		redir_pc_q          <= wb_spr_redir_valid ? wb_spr_redir_pc : wb_q.next_pc;
+		redir_pc_q          <= wb_spr_redir_pc;
 		sb_commit_q         <= wb_spr_sb_commit;
 
 		wr_q.valid          <= wb_spr_commit_ok;
@@ -2209,7 +2209,7 @@ always_ff @(posedge clk) begin
 		end
 
 		// Registered non-speculative WB -> IF1 Branch Predictor Update (cycle-locked with flush_q!)
-		br_upd_q.valid      <= wb_spr_v_core_q;
+		br_upd_q.valid      <= wb_spr_v_live_w;
 		br_upd_q.final_ok   <= wb_spr_commit_ok & ~wb_spr_exc_taken & wb_q.last;
 		br_upd_q.first_uop  <= wb_q.first;
 		br_upd_q.fault_kill <= wb_spr_abort | wb_spr_exc_taken;
@@ -2361,16 +2361,6 @@ always_ff @(posedge clk) begin
 				wb_spr_v_core_q  <= 1'b0;
 				wb_lfs_pend_q    <= 1'b0;
 				lfs_st           <= 2'd0;
-			end
-			// Only 1-bit WB valid/forward flags are suppressed by wb_redir_now (0 ENA on wb_q payload!)
-			if (wb_redir_now) begin
-				wb_q.valid       <= 1'b0;
-				wb_gpr_fwd_v_q   <= 1'b0;
-				wb_upd_fwd_v_q   <= 1'b0;
-				wb_fpr_fwd_v_q   <= 1'b0;
-				wb_spr_v_q       <= 1'b0;
-				wb_spr_v_core_q  <= 1'b0;
-				wb_lfs_pend_q    <= 1'b0;
 			end
 
 			// D1 -> D2 advance
@@ -2629,6 +2619,12 @@ always_ff @(posedge clk) begin
 			$fatal(1, "ppc604_core: ex_can_leave asserted while d1_slot_ready=0");
 		if (ex_q.valid & ex_q.is_mem & ~ex_unit_done)
 			$fatal(1, "ppc604_core: memory op in EX with ex_unit_done=0");
+		if (ex_q.valid & ex_q.pre_exc & (ex_q.is_mul | ex_q.is_div | ex_q.is_fpu | ex_q.is_fsys))
+			$fatal(1, "ppc604_core: pre_exc set alongside multi-cycle unit flag");
+		if ((wb_spr_commit_ok & wb_q.last & ~wb_spr_redir_valid) & (wb_spr_redir_pc != wb_q.next_pc))
+			$fatal(1, "ppc604_core: wb_spr_redir_pc != wb_q.next_pc on non-SPR commit");
+		if (wb_spr_redir_valid & ~wb_spr_exc_taken & ~(wb_spr_commit_ok & wb_q.last))
+			$fatal(1, "ppc604_core: wb_spr_redir_valid without exc_taken or commit_ok&last");
 		if (~wr_q.valid & (wr_q.gpr_we0 | wr_q.gpr_we1 | wr_q.fpr_we))
 			$fatal(1, "ppc604_core: wr_q write enable without wr_q.valid");
 		if (wb_spr_v_q != (wb_q.valid & ~wb_lfs_pend_q))
