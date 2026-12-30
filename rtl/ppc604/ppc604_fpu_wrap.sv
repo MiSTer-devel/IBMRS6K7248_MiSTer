@@ -1576,27 +1576,31 @@ wire cq_do_pop     = cq_head_ready & (~cq_pop_valid | cq_pop_ready);
 cq_entry_t cq_h;
 assign cq_h = cq[cq_head];
 
-// Fast flat FPSCR commit merge: pre-computes arch VX and checks packed 12-bit
-// sticky flags in parallel with the 8:1 CQ head mux (5 LUT levels vs 7).
-wire [11:0] arch_set12   = pack_set12(arch_fpscr_in);
-wire        arch_vx      = |(arch_fpscr_in & 32'h01F80700);
-wire [31:0] cq_h_set32   = unpack_set12(cq_h.set12);
-wire [3:0]  cq_new_exc4  = {
-	|(cq_h.set12[11:9] & ~arch_set12[11:9]),
-	|(cq_h.set12[8:6]  & ~arch_set12[8:6]),
-	|(cq_h.set12[5:3]  & ~arch_set12[5:3]),
-	|(cq_h.set12[2:0]  & ~arch_set12[2:0])
+// Fast flat FPSCR commit merge with 1-cycle CQ output-stage bypass:
+// When an uncommitted fpscr_wr entry sits in cq_pop_valid, forward its merged
+// cq_pop_fpscr_out so back-to-back CQ pops never lose sticky FPSCR flags.
+wire        cq_fwd_fpscr  = cq_pop_valid & cq_pop_fpscr_wr;
+wire [31:0] cq_base_fpscr = cq_fwd_fpscr ? cq_pop_fpscr_out : arch_fpscr_in;
+wire [11:0] base_set12    = pack_set12(cq_base_fpscr);
+wire        arch_vx       = |(arch_fpscr_in & 32'h01F80700);
+wire        base_vx       = cq_fwd_fpscr ? cq_pop_fpscr_out[29] : arch_vx;
+wire [31:0] cq_h_set32    = unpack_set12(cq_h.set12);
+wire [3:0]  cq_new_exc4   = {
+	|(cq_h.set12[11:9] & ~base_set12[11:9]),
+	|(cq_h.set12[8:6]  & ~base_set12[8:6]),
+	|(cq_h.set12[5:3]  & ~base_set12[5:3]),
+	|(cq_h.set12[2:0]  & ~base_set12[2:0])
 };
-wire        cq_h_vx      = arch_vx | cq_h.vx;
-wire        cq_h_ox      = arch_fpscr_in[28] | cq_h.set12[11];
-wire        cq_h_ux      = arch_fpscr_in[27] | cq_h.set12[10];
-wire        cq_h_zx      = arch_fpscr_in[26] | cq_h.set12[9];
-wire        cq_h_xx      = arch_fpscr_in[25] | cq_h.set12[8];
-wire        cq_h_fex     = (cq_h_vx & arch_fpscr_in[7]) | (cq_h_ox & arch_fpscr_in[6]) |
-                           (cq_h_ux & arch_fpscr_in[5]) | (cq_h_zx & arch_fpscr_in[4]) |
-                           (cq_h_xx & arch_fpscr_in[3]);
-wire        cq_h_fx      = arch_fpscr_in[31] | (|cq_new_exc4);
-wire [31:0] cq_h_fpscr_or = arch_fpscr_in | cq_h_set32;
+wire        cq_h_vx       = base_vx | cq_h.vx;
+wire        cq_h_ox       = cq_base_fpscr[28] | cq_h.set12[11];
+wire        cq_h_ux       = cq_base_fpscr[27] | cq_h.set12[10];
+wire        cq_h_zx       = cq_base_fpscr[26] | cq_h.set12[9];
+wire        cq_h_xx       = cq_base_fpscr[25] | cq_h.set12[8];
+wire        cq_h_fex      = (cq_h_vx & cq_base_fpscr[7]) | (cq_h_ox & cq_base_fpscr[6]) |
+                            (cq_h_ux & cq_base_fpscr[5]) | (cq_h_zx & cq_base_fpscr[4]) |
+                            (cq_h_xx & cq_base_fpscr[3]);
+wire        cq_h_fx       = cq_base_fpscr[31] | (|cq_new_exc4);
+wire [31:0] cq_h_fpscr_or = cq_base_fpscr | cq_h_set32;
 
 logic [31:0] cq_h_fpscr_merged;
 always_comb begin
@@ -1610,11 +1614,11 @@ always_comb begin
 			cq_h_fpscr_merged[17] = cq_h.fi;
 		end
 		if (cq_h.fprf_we) begin
-			cq_h_fpscr_merged[16:12] = cq_h.is_cmp ? {arch_fpscr_in[16], cq_h.fprf[3:0]} : cq_h.fprf;
+			cq_h_fpscr_merged[16:12] = cq_h.is_cmp ? {cq_base_fpscr[16], cq_h.fprf[3:0]} : cq_h.fprf;
 		end
 	end
 	else begin
-		cq_h_fpscr_merged = arch_fpscr_in;
+		cq_h_fpscr_merged = cq_base_fpscr;
 	end
 end
 wire [3:0]  cq_h_cr_merged = cq_h.is_cmp ? cq_h.cr_val : cq_h_fpscr_merged[31:28];
@@ -1625,6 +1629,8 @@ always_comb begin
 		if (cq_valid_v[i] & cq[i].frd_wr)
 			cq_fpr_busy[cq[i].frd] = 1'b1;
 	end
+	if (cq_pop_valid & cq_pop_frd_we)
+		cq_fpr_busy[cq_pop_frd] = 1'b1;
 end
 
 always_ff @(posedge clk) begin

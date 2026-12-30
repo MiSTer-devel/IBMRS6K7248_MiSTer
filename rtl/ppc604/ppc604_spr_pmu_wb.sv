@@ -463,10 +463,25 @@ wire [1:0] p2_eff = pmc234_cnt_en ? pmc2_inc : 2'd0;
 wire [1:0] p3_eff = (mode_604e_q & pmc234_cnt_en) ? pmc3_inc : 2'd0;
 wire [1:0] p4_eff = (mode_604e_q & pmc234_cnt_en) ? pmc4_inc : 2'd0;
 
-wire pmc1_msb_edge = (pmc1[31:1] == 31'h3FFFFFFF) & ((pmc1[0] & (|p1_eff)) | p1_eff[1]);
-wire pmc2_msb_edge = (pmc2[31:1] == 31'h3FFFFFFF) & ((pmc2[0] & (|p2_eff)) | p2_eff[1]);
-wire pmc3_msb_edge = (pmc3[31:1] == 31'h3FFFFFFF) & ((pmc3[0] & (|p3_eff)) | p3_eff[1]);
-wire pmc4_msb_edge = (pmc4[31:1] == 31'h3FFFFFFF) & ((pmc4[0] & (|p4_eff)) | p4_eff[1]);
+wire pmc1_hi_ones   = &pmc1[30:1];
+wire pmc2_hi_ones   = &pmc2[30:1];
+wire pmc3_hi_ones   = &pmc3[30:1];
+wire pmc4_hi_ones   = &pmc4[30:1];
+
+wire pmc1_lo_ovf    = (pmc1[0] & (|p1_eff)) | p1_eff[1];
+wire pmc2_lo_ovf    = (pmc2[0] & (|p2_eff)) | p2_eff[1];
+wire pmc3_lo_ovf    = (pmc3[0] & (|p3_eff)) | p3_eff[1];
+wire pmc4_lo_ovf    = (pmc4[0] & (|p4_eff)) | p4_eff[1];
+
+wire pmc1_msb_flip  = pmc1_hi_ones & pmc1_lo_ovf;
+wire pmc2_msb_flip  = pmc2_hi_ones & pmc2_lo_ovf;
+wire pmc3_msb_flip  = pmc3_hi_ones & pmc3_lo_ovf;
+wire pmc4_msb_flip  = pmc4_hi_ones & pmc4_lo_ovf;
+
+wire pmc1_msb_edge  = ~pmc1[31] & pmc1_msb_flip;
+wire pmc2_msb_edge  = ~pmc2[31] & pmc2_msb_flip;
+wire pmc3_msb_edge  = ~pmc3[31] & pmc3_msb_flip;
+wire pmc4_msb_edge  = ~pmc4[31] & pmc4_msb_flip;
 
 wire pmu_msb_edge =
 	(mmcr0[15] & pmc1_msb_edge) |
@@ -515,7 +530,7 @@ wire x_fpen  = wb_valid & ~x_abort_any & wb_fpen & fp_trap_on;
 wire x_trace = wb_valid & wb_last & ~x_abort_any & ~x_fpen & ~sys_is_rfi &
                ((msr[MSR_SE] & ~(sys_is_mtmsr & ~wb_op_a[MSR_SE])) | (msr[MSR_BE] & wb_is_branch));
 
-wire any_exc = (x_abort_any | x_fpen | x_trace) & ~checkstop_q;
+wire any_exc = (x_abort_any | x_fpen | x_trace) & ~checkstop_q & ~(x_chkstop & ~x_sreset);
 
 logic [12:0] exc_vec_w;
 logic [31:0] exc_srr1_info;
@@ -538,6 +553,7 @@ always_comb begin
 
 	if (x_sreset)        begin exc_vec_w = 13'h0100; end
 	else if (x_mchk)     begin exc_vec_w = 13'h0200; exc_srr1_info = {12'd0, mchk_cause_q, 16'd0}; exc_is_mchk = 1'b1; end
+	else if (x_chkstop)  begin end // checkstop suppresses all lower-priority exceptions
 	else if (x_irq_ext)  begin exc_vec_w = 13'h0500; end
 	else if (x_irq_pmu)  begin exc_vec_w = 13'h0F00; exc_is_pmu = 1'b1; end
 	else if (x_irq_dec)  begin exc_vec_w = 13'h0900; exc_is_dec = 1'b1; end
@@ -555,11 +571,15 @@ always_comb begin
 	else if (x_trace)    begin exc_vec_w = 13'h0D00; exc_srr0_val = wb_next_pc; end
 end
 
-wire [31:0] vec_base    = msr[MSR_IP] ? 32'hFFF00000 : 32'h00000000;
+// If mtmsr commits while MSR[SE]=1 and keeps MSR[SE]=1, Trace (0x0D00) saves
+// and vectors using the post-mtmsr MSR value.
+wire        trace_mtmsr = x_trace & sys_is_mtmsr;
+wire [31:0] msr_pre_exc = trace_mtmsr ? (wb_op_a & MSR_MASK) : msr;
+wire [31:0] vec_base    = msr_pre_exc[MSR_IP] ? 32'hFFF00000 : 32'h00000000;
 wire [31:0] exc_target  = vec_base | {19'd0, exc_vec_w};
 
 // MSR on exception entry (LE <- ILE; ILE, IP kept; ME kept except Machine Check)
-wire [31:0] msr_exc  = (msr & 32'h00011040) | {31'd0, msr[MSR_ILE]};
+wire [31:0] msr_exc  = (msr_pre_exc & 32'h00011040) | {31'd0, msr_pre_exc[MSR_ILE]};
 wire [31:0] msr_mchk = (msr & 32'h00010040) | {31'd0, msr[MSR_ILE]};
 
 // ---- Next-state calculation for CR, XER, LR, CTR, FPSCR, MSR on commit ----
@@ -685,7 +705,7 @@ always_ff @(posedge clk) begin
 	ic_flash_inval <= 1'b0;
 	dc_flash_inval <= 1'b0;
 
-	if (x_chkstop)
+	if (x_chkstop & ~x_sreset)
 		checkstop_q <= 1'b1;
 
 	// Timebase and decrementer tick
@@ -784,7 +804,7 @@ always_ff @(posedge clk) begin
 	// Exception entry (overrides normal MSR write, including x_fpen and x_trace)
 	if (any_exc) begin
 		srr0 <= exc_srr0_val & 32'hFFFFFFFC;
-		srr1 <= (msr & SRR1_MASK) | exc_srr1_info;
+		srr1 <= (msr_pre_exc & SRR1_MASK) | exc_srr1_info;
 		msr  <= exc_is_mchk ? msr_mchk : msr_exc;
 	end
 
@@ -812,10 +832,10 @@ always_ff @(posedge clk) begin
 		p1_int_nx    = (mtspr_commit & (wb_spr == 10'd952)) ? wb_op_a[15] : mmcr0[15];
 		p2_int_nx    = (mtspr_commit & (wb_spr == 10'd952)) ? wb_op_a[14] : mmcr0[14];
 		tb_int_en_nx = (mtspr_commit & (wb_spr == 10'd952)) ? wb_op_a[22] : mmcr0[22];
-		p1_msb_nx    = (mtspr_commit & (wb_spr == 10'd953)) ? wb_op_a[31] : (pmc1[31] | pmc1_msb_edge);
-		p2_msb_nx    = (mtspr_commit & (wb_spr == 10'd954)) ? wb_op_a[31] : (pmc2[31] | pmc2_msb_edge);
-		p3_msb_nx    = (mtspr_commit & (wb_spr == 10'd957) & mode_604e_q) ? wb_op_a[31] : (pmc3[31] | pmc3_msb_edge);
-		p4_msb_nx    = (mtspr_commit & (wb_spr == 10'd958) & mode_604e_q) ? wb_op_a[31] : (pmc4[31] | pmc4_msb_edge);
+		p1_msb_nx    = (mtspr_commit & (wb_spr == 10'd953)) ? wb_op_a[31] : (pmc1[31] ^ pmc1_msb_flip);
+		p2_msb_nx    = (mtspr_commit & (wb_spr == 10'd954)) ? wb_op_a[31] : (pmc2[31] ^ pmc2_msb_flip);
+		p3_msb_nx    = (mtspr_commit & (wb_spr == 10'd957) & mode_604e_q) ? wb_op_a[31] : (pmc3[31] ^ pmc3_msb_flip);
+		p4_msb_nx    = (mtspr_commit & (wb_spr == 10'd958) & mode_604e_q) ? wb_op_a[31] : (pmc4[31] ^ pmc4_msb_flip);
 		tb_lat_nx    = exc_clr_pmu ? 1'b0 :
 		               ~tb_int_en_nx ? 1'b0 :
 		               (tb_int_latched | (~pmu_freeze & tb_bit_trans));

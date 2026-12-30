@@ -800,7 +800,72 @@ void test_fpu_wrap(Vppc_ex_tb* tb, Rng& rng) {
         fail("CQ FPSCR sticky FX/XX merge failed");
     if (!tb->cq_empty || tb->cq_fpr_busy != 0)
         fail("CQ not empty after drain");
-    std::printf("[PASS] ppc604_fpu_wrap (8-entry CQ): in-order commit, busy bitmap, FPSCR merge verified\n");
+
+    // Back-to-back 2-entry fpscr_wr=1 CQ drain test (checks 1-cycle FPSCR bypass & cq_fpr_busy)
+    tb->cq_pop_ready = 0;
+    tb->cq_arch_fpscr_in = 0;
+    // Entry 0: 1.0 / 0.0 -> sets ZX (bit 26) + FX (bit 31), frd=10
+    // Entry 1: 1.0 / 3.0 -> sets XX (bit 25) + FX (bit 31), frd=11
+    const uint64_t b2b_a[2]   = { 0x3FF0000000000000ULL, 0x3FF0000000000000ULL };
+    const uint64_t b2b_b[2]   = { 0x0000000000000000ULL, 0x4008000000000000ULL };
+    const uint8_t  b2b_frd[2] = { 10, 11 };
+    for (int k = 0; k < 2; k++) {
+        tb->fpu_req_valid    = 1;
+        tb->fpu_req_cq_push  = 1;
+        tb->fpu_req_pc       = 0x2000u + 4u * k;
+        tb->fpu_req_insn     = 0xFC000010u + k;
+        tb->fpu_req_frd      = b2b_frd[k];
+        tb->fpu_req_frd_wr   = 1;
+        tb->fpu_req_fpscr_wr = 1;
+        tb->fpu_req_cr_wr    = 0;
+        tb->fpu_ctl_op       = FPU_DIV;
+        tb->fpu_ctl_single   = 0;
+        tb->fpu_ctl_rc       = 0;
+        tb->fpu_a            = b2b_a[k];
+        tb->fpu_b            = b2b_b[k];
+        tb->fpu_c            = 0;
+        tb->fpu_fpscr_in     = 0;
+        int guard = 0;
+        while (true) {
+            tb->eval();
+            bool fire = tb->dut_fpu_req_ready;
+            tick(tb);
+            if (fire) break;
+            if (++guard > 100) fail("CQ b2b push timeout");
+        }
+        tb->fpu_req_valid = 0;
+    }
+    // Wait with cq_pop_ready=0 until Entry 0 sits in cq_pop_valid AND Entry 1 is ready in CQ
+    for (int cyc = 0; cyc < 80; cyc++) tick(tb);
+    tb->eval();
+    if (!tb->cq_pop_valid || tb->cq_pop_frd != 10)
+        fail("CQ b2b Entry 0 not staged in cq_pop_valid");
+    if ((tb->cq_fpr_busy & ((1u << 10) | (1u << 11))) != ((1u << 10) | (1u << 11)))
+        fail("CQ b2b cq_fpr_busy dropped uncommitted cq_pop_frd early");
+
+    // Drain both back-to-back on consecutive cycles with WB updating arch_fpscr_in on tick()
+    uint32_t b2b_arch = 0;
+    tb->cq_arch_fpscr_in = b2b_arch;
+    tb->cq_pop_ready = 1;
+    tb->eval();
+    if ((tb->cq_pop_fpscr_out & 0x84000000u) != 0x84000000u)
+        fail("CQ b2b Entry 0 missing FX|ZX");
+    uint32_t next_arch = tb->cq_pop_fpscr_out;
+    tick(tb); // WB commits Entry 0 while CQ simultaneously pops Entry 1
+    b2b_arch = next_arch;
+    tb->cq_arch_fpscr_in = b2b_arch;
+    tb->eval();
+    if (!tb->cq_pop_valid || tb->cq_pop_frd != 11)
+        fail("CQ b2b Entry 1 did not pop back-to-back");
+    if ((tb->cq_fpr_busy & (1u << 11)) == 0 || (tb->cq_fpr_busy & (1u << 10)) != 0)
+        fail("CQ b2b cq_fpr_busy mismatch on Entry 1 cycle");
+    if ((tb->cq_pop_fpscr_out & 0x86000000u) != 0x86000000u)
+        fail("CQ b2b Entry 1 dropped Entry 0 sticky ZX bit");
+    tick(tb);
+    tb->eval();
+    if (tb->cq_pop_valid || !tb->cq_empty || tb->cq_fpr_busy != 0)
+        fail("CQ b2b not cleanly empty after 2nd pop");
+    std::printf("[PASS] ppc604_fpu_wrap (8-entry CQ): in-order commit, back-to-back FPSCR bypass, busy bitmap verified\n");
 }
 
 void wb_reset_mode(Vppc_ex_tb* tb, bool mode_604e, uint8_t pll_cfg) {
@@ -929,6 +994,27 @@ void test_spr_pmu_wb(Vppc_ex_tb* tb) {
     tick(tb);
     if (tb->wb_srr0_o != 0x00003040u) fail("MSR[BE] SRR0 target mismatch");
 
+    // mtmsr with MSR[SE]=1 keeping SE=1 while modifying EE/IP/ILE must commit first,
+    // then take 0x0D00 saving post-mtmsr MSR in SRR1 and vectoring via post-mtmsr IP.
+    wb_mtmsr(tb, 0x00001400u); // ME=1, SE=1, IP=0, EE=0, ILE=0
+    clear_wb_inputs(tb);
+    tb->wb_valid   = 1;
+    tb->wb_first   = 1;
+    tb->wb_last    = 1;
+    tb->wb_pc      = 0x00003800u;
+    tb->wb_next_pc = 0x00003804u;
+    tb->wb_is_sys  = 1;
+    tb->wb_sys_op  = SYS_MTMSR;
+    tb->wb_op_a    = 0x00019440u; // ILE=1, EE=1, ME=1, SE=1, IP=1
+    tb->eval();
+    if (!tb->wb_commit_ok || !tb->wb_exc_taken || tb->wb_exc_vector != 0x0D00 ||
+        tb->wb_redir_pc != 0xFFF00D00u)
+        fail("mtmsr+SE trace did not vector with post-mtmsr IP");
+    tick(tb);
+    if (tb->wb_srr0_o != 0x00003804u || tb->wb_srr1_o != 0x00009440u ||
+        tb->wb_msr_o != 0x00011041u)
+        fail("mtmsr+SE trace saved stale MSR in SRR1 or MSR");
+
     // ---- Test 4: Machine Check (0x0200 when MSR[ME]=1, checkstop when MSR[ME]=0) ----
     wb_reset_mode(tb, true, 0x4);
     wb_mtmsr(tb, 0x00001040u); // ME=1, IP=1
@@ -948,13 +1034,23 @@ void test_spr_pmu_wb(Vppc_ex_tb* tb) {
         (tb->wb_msr_o & 0x00001000u) != 0) // ME MUST be cleared on Machine Check entry!
         fail("Machine Check SRR0/SRR1/MSR[ME] mismatch");
 
-    // Machine Check with MSR[ME]=0 -> checkstop!
+    // Machine Check with MSR[ME]=0 -> checkstop with ZERO phantom exception/redirect/SRR clobber!
+    uint32_t pre_cs_srr0 = tb->wb_srr0_o;
+    uint32_t pre_cs_srr1 = tb->wb_srr1_o;
+    uint32_t pre_cs_msr  = tb->wb_msr_o;
     clear_wb_inputs(tb);
     tb->wb_mchk_req = 1;
     tick(tb); // latches mchk_q
     tb->wb_mchk_req = 0;
+    tb->wb_valid    = 1;
+    tb->wb_pc       = 0x00004100u;
+    tb->eval();
+    if (tb->wb_exc_taken || tb->wb_redir_valid || tb->wb_commit_ok || !tb->wb_abort)
+        fail("Checkstop cycle fired phantom exception/redirect or failed to abort");
     tick(tb); // latches checkstop_q
-    if (!tb->wb_checkstop) fail("Machine Check with MSR[ME]=0 failed to enter checkstop");
+    if (!tb->wb_checkstop || tb->wb_srr0_o != pre_cs_srr0 ||
+        tb->wb_srr1_o != pre_cs_srr1 || tb->wb_msr_o != pre_cs_msr)
+        fail("Machine Check with MSR[ME]=0 failed to enter checkstop cleanly");
 
     // ---- Test 5: IABR (0x1300) and DABR DSI (0x0300, DSISR[9]=1) ----
     wb_reset_mode(tb, true, 0x4);
@@ -1046,6 +1142,25 @@ void test_spr_pmu_wb(Vppc_ex_tb* tb) {
     tick(tb);
     if (tb->wb_pmc4_o != 0x80000000u || !tb->wb_pmu_irq_pending)
         fail("604e PMC4 overflow interrupt failed");
+
+    // Test PMC1 wraparound 0xFFFFFFFF -> 0x00000000 (inc=1) and 0xFFFFFFFE -> 0x00000000 (inc=2):
+    // MSB becomes 0 so pmu_irq_pending MUST be 0 (no 1-cycle false IRQ).
+    wb_mtspr(tb, 958, 0u);          // clear PMC4 MSB
+    wb_mtspr(tb, 953, 0xFFFFFFFFu); // PMC1 = 0xFFFFFFFF
+    wb_mtspr(tb, 952, (1u << 26) | (1u << 15) | (1u << 6)); // ENINT=1, PMC1INT=1, PMC1SEL=1 (cycles)
+    clear_wb_inputs(tb);
+    tick(tb);
+    if (tb->wb_pmc1_o != 0x00000000u || tb->wb_pmu_irq_pending)
+        fail("PMU PMC1 0xFFFFFFFF->0x00000000 wrap raised false IRQ");
+
+    wb_mtspr(tb, 952, 0u);          // stop counters before loading PMC1
+    wb_mtspr(tb, 953, 0xFFFFFFFEu); // PMC1 = 0xFFFFFFFE
+    wb_mtspr(tb, 952, (1u << 26) | (1u << 15) | (2u << 6)); // ENINT=1, PMC1INT=1, PMC1SEL=2 (retired)
+    clear_wb_inputs(tb);
+    tb->pmu_ev_retired = 2;
+    tick(tb);
+    if (tb->wb_pmc1_o != 0x00000000u || tb->wb_pmu_irq_pending)
+        fail("PMU PMC1 0xFFFFFFFE+2->0x00000000 wrap raised false IRQ");
 
     // ---- Test 7: Remaining vectors (0x0100, 0x0400, 0x0500, 0x0600, 0x0700, 0x0800, 0x0900, 0x0C00) + HID0 flash inval + TB wrap ----
     wb_reset_mode(tb, false, 0x4);
