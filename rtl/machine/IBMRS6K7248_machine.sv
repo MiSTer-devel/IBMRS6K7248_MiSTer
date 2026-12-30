@@ -436,6 +436,7 @@ dq_t          dq;
 logic         dq_w1;                                       // a write's second word (be 3-0) still to go
 logic         own_cpu, own_dma;                            // whose request the crossing holds
 logic         snoop_gap;
+logic         dev_busy;                 // a device request taken, not yet answered
 wire          port_free = ~own_cpu & ~own_dma;
 wire          grant_dma = port_free & (dq == DQ_MEM);
 wire          grant_cpu = port_free & ~grant_dma & (dq != DQ_MEM) & c_req & to_mem & ~dev_busy;
@@ -512,7 +513,6 @@ always_ff @(posedge clk) begin
 end
 
 // ---- device accesses, a word at a time ----------------------------------------------------
-logic         dev_busy;                 // a device request taken, not yet answered
 logic         dev_ack;
 logic         d_we, d_line;
 logic [31:2]  d_addr;                   // the line's first word, or the word
@@ -594,6 +594,11 @@ always_ff @(posedge clk) begin
 end
 
 // the S3's request: from the word's access until its answer
+wire          s3_hit;
+wire   [3:0]  le_be;
+wire  [31:0]  le_wd;
+logic [31:0]  cf8;
+wire          cfg_dev14, cfg_dev16, cfg_dev12;
 always_ff @(posedge clk) begin
 	if (d_go & s3_hit) s3_sel <= 1'b1;
 	if (s3_ack)         s3_sel <= 1'b0;
@@ -678,7 +683,7 @@ IBMRS6K7248_uart #(.CLK_HZ(CPU_HZ), .FAST(UART_FAST)) com2 (
 // ---- the S3 Vision864 (PCI device 14): its ports, its frame buffer --------------------------
 wire        s_pcimem = p_a[31:30] == 2'b11 && p_a[31:24] != 8'hFF;      // C0000000-FEFFFFFF
 logic       s3_io_hit, s3_mem_hit;
-wire        s3_hit   = (s_isa & s3_io_hit) | (s_pcimem & s3_mem_hit);
+assign      s3_hit   = (s_isa & s3_io_hit) | (s_pcimem & s3_mem_hit);
 logic [31:0] s3_cfg_q;
 logic        s3_irq;
 IBMRS6K7248_s3 #(.CLK_HZ(CPU_HZ)) s3 (
@@ -705,6 +710,9 @@ wire         ncr_hit = (s_pciio && ncr_io_on && ncr_io_base == {2'b00, ia[29:8]}
                        (s_pcimem && ncr_mem_on && ncr_mem_base == {2'b00, p_a[29:8]});
 logic [31:0] ncr_cfg_q, ncr_q;
 logic        ncr_irq;
+logic        n_sel, n_sel_atn, n_sel_done, n_sel_fail, n_bsy, n_req, n_ack, n_ackhold, n_atn;
+logic [2:0]  n_sel_id;
+logic [7:0]  n_idata;
 IBMRS6K7248_ncr810 #(.STO_UNIT(STO_UNIT)) ncr810 (
 	.clk, .reset,
 	.cfg_sel(d_go & cfg_dev16), .cfg_we(d_we), .cfg_reg(cf8[7:2]), .cfg_be(le_be), .cfg_wdata(le_wd), .cfg_rdata(ncr_cfg_q),
@@ -726,9 +734,6 @@ IBMRS6K7248_ncr810 #(.STO_UNIT(STO_UNIT)) ncr810 (
 // installed OS/2 then needed its loader's prompts answered by hand.) The CD-ROM, under the 830/850 planar
 // IDs only, is a second initiator on the SCSI target's bus, given it while the 53C810 has nothing connected (a
 // 53C810 selection while it holds the bus is not seen: under the 850's personality the OSes use the IDE drive)
-logic        n_sel, n_sel_atn, n_sel_done, n_sel_fail, n_bsy, n_req, n_ack, n_ackhold, n_atn;
-logic [2:0]  n_sel_id;
-logic [7:0]  n_idata;
 logic [31:0] atapi_q;
 logic        atapi_irq, atapi_hit;
 `ifdef IBMRS6K7248_ATAPI
@@ -1014,17 +1019,16 @@ end
 function automatic logic [31:0] swap32(input logic [31:0] x);
 	swap32 = {x[7:0], x[15:8], x[23:16], x[31:24]};
 endfunction
-wire  [3:0] le_be = {p_be[0], p_be[1], p_be[2], p_be[3]};
-wire [31:0] le_wd = swap32(p_wd);
-logic [31:0] cf8;
+assign      le_be = {p_be[0], p_be[1], p_be[2], p_be[3]};
+assign      le_wd = swap32(p_wd);
 wire        cf8_hit = s_isa && port == 16'h0CF8;
 wire        cfc_hit = s_isa && port == 16'h0CFC;
 wire        cfg_on  = cf8[31] && cf8[23:16] == 8'd0 && cf8[10:8] == 3'd0;   // bus 0, function 0
 wire        cfg_dev0  = cfc_hit && cfg_on && cf8[15:11] == 5'd0;
 wire        cfg_dev11 = cfc_hit && cfg_on && cf8[15:11] == 5'd11;
-wire        cfg_dev14 = cfc_hit && cfg_on && cf8[15:11] == 5'd14;
-wire        cfg_dev16 = cfc_hit && cfg_on && cf8[15:11] == 5'd16;
-wire        cfg_dev12 = cfc_hit && cfg_on && cf8[15:11] == 5'd12;
+assign      cfg_dev14 = cfc_hit && cfg_on && cf8[15:11] == 5'd14;
+assign      cfg_dev16 = cfc_hit && cfg_on && cf8[15:11] == 5'd16;
+assign      cfg_dev12 = cfc_hit && cfg_on && cf8[15:11] == 5'd12;
 always_ff @(posedge clk) begin
 	if (d_go & d_we & cf8_hit)
 		for (int k = 0; k < 4; k++) if (le_be[k]) cf8[8 * k +: 8] <= le_wd[8 * k +: 8];

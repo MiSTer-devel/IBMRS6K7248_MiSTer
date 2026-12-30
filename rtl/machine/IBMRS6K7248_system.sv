@@ -234,6 +234,7 @@ logic [31:2]  vb_addr;
 logic [3:0]   vb_be;
 logic [255:0] vb_wdata, vb_rdata;
 logic [255:0] v_rdata_w;
+logic [15:0]  card_l, card_r;                 // the audio card's
 
 IBMRS6K7248_machine #(.CPU_HZ(CPU_HZ), .TB_HZ(TB_HZ), .LE_MODE(LE_MODE), .UART_FAST(UART_FAST), .RTC_FAST(RTC_FAST), .STO_UNIT(STO_UNIT)) machine (
 	.clk, .reset, .simm_cfg, .rom_at, .rom_512k, .planar_id,
@@ -259,7 +260,6 @@ IBMRS6K7248_machine #(.CPU_HZ(CPU_HZ), .TB_HZ(TB_HZ), .LE_MODE(LE_MODE), .UART_F
 );
 
 // ---- the SCSI devices ----------------------------------------------------------------------
-logic [15:0]  card_l, card_r;                 // the audio card's
 logic signed [15:0] cd_l, cd_r;               // the CD's (IBMRS6K7248_CDAUDIO; else 0)
 IBMRS6K7248_scsitgt #(.CLK_HZ(CPU_HZ)) scsi (
 	.clk, .rst(reset), .clk_h(clk_b),

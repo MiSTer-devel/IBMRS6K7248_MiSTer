@@ -511,6 +511,10 @@ wire mem_mem = mem_load | mem_store;
 wire mem_room_free = ~mo_valid & (~mem_valid | ~mem_mem);
 wire mem_room_pass = ~mo_valid & mem_valid & mem_mem & mu_final & ~mem_resv_set & ~mem_resv_clr;
 wire mem_room = mem_room_free | (mem_room_pass & ex_pass_ok);
+wire is_int;
+logic int_resp;
+wire is_fpu;
+wire fpu_resp_ex;
 wire ex_regular_done = ~ex_stall & (is_int ? int_resp : is_fpu ? fpu_resp_ex : 1'b1);
 wire ex_ready  = ~ex_valid | (ex_regular_done & mem_room & ex_order_ready) | completion_push_ex;
 // EX's payload goes into MEM's newer slot (decided before the abort and
@@ -828,6 +832,7 @@ wire [BTB_SET_BITS-1:0] btb_next_idx = btb_pred_idx;
 (* keep = "true" *) wire btb_write_next = (btb_widx == btb_next_idx);
 (* keep = "true" *) wire btb_write_tgt = (btb_widx == btb_tgt_idx);
 (* keep = "true" *) wire btb_write_seq = (btb_widx == btb_seq_idx);
+wire ahead_go;
 wire btb_write_read = btb_rd_redir ? (br_taken ? btb_write_tgt : btb_write_seq) :
                       ahead_go ? btb_write_next : btb_write_current;
 
@@ -942,7 +947,7 @@ wire [31:0] pc_next = reset ? reset_pc : redir ? redir_pc : fetch_go ? pred_pc :
 // The BTB and ITT read ahead for the predicted next address whenever the
 // fetch asks, not waiting for its grant (behind the MMU's translation of
 // pc_f); a fetch that then waits keeps its rows in registers (pred_hold).
-wire ahead_go = if_req;
+assign ahead_go = if_req;
 always_ff @(posedge clk) pred_hold <= ahead_go & ~fetch_go & ~redir & ~reset;
 wire [31:0] pc_ahead = ahead_go ? pred_pc : pc_f;
 wire [31:0] pc_f4 = pc_f + 32'd4;
@@ -1329,7 +1334,7 @@ logic        fpu_resp;                   // the unit's answer, and whom it goes 
 // (an answer with nothing in the order FIFO is a move's or select's, given
 // in its request's cycle, which the FIFO never sees: EX's)
 wire         fo_for_ex  = (fo_count == 3'd0) | fo_ex[fo_head];
-wire         fpu_resp_ex = fpu_resp & fo_for_ex;
+assign       fpu_resp_ex = fpu_resp & fo_for_ex;
 wire         fpu_resp_q  = fpu_resp & ~fo_for_ex;
 logic [63:0] fpu_result;
 logic        fpu_result_we;
@@ -1388,6 +1393,7 @@ DSPPC604_alu completion_alu
 	.log_o (), .rot_o (), .clz_o (), .exts_o ()
 	/* verilator lint_on PINCONNECTEMPTY */
 );
+wire cq_live;
 assign completion_pop = (completion_older_count != 4'd0) &
                         ~(completion_exec_valid & (completion_exec_slot == completion_head)) &
                         (~completion_fp_pend[completion_head] | cq_live) &
@@ -1407,7 +1413,7 @@ wire        cq_pop_fp    = completion_pop & completion_queue[completion_head].fp
 // the unit's answer for the head entry pops it in the answer's own cycle,
 // with the live result (as EX's leave took the answer before the queue):
 // the head's fields are then the unit's outputs
-wire        cq_live      = fpu_resp_q & (fo_slot[fo_head] == completion_head);
+assign      cq_live      = fpu_resp_q & (fo_slot[fo_head] == completion_head);
 wire [63:0] cq_h_value   = cq_live ? fpu_result  : completion_queue[completion_head].value;
 wire        cq_h_we      = cq_live ? fpu_result_we : completion_queue[completion_head].we;
 wire [31:0] cq_h_set     = cq_live ? fpu_set     : completion_queue[completion_head].set;
@@ -1713,9 +1719,8 @@ wire ex_stall_ops = completion_dependency | mo_dep | (mem_load & (fa_ld | fb_ld 
                     (wb_fden & ((ffa_wb & ~ffa_mem) | (ffb_wb & ~ffb_mem) | (ffc_wb & ~ffc_mem)));
 
 // ---- integer unit ----------------------------------------------------------
-wire is_int = (ex_dec.unit == UNIT_ALU) | (ex_dec.unit == UNIT_MUL) | (ex_dec.unit == UNIT_DIV);
+assign is_int = (ex_dec.unit == UNIT_ALU) | (ex_dec.unit == UNIT_MUL) | (ex_dec.unit == UNIT_DIV);
 
-logic        int_resp;
 logic [31:0] int_result;
 logic [31:0] int_log, int_rot, int_clz, int_exts, int_mul_hi, int_mul_lo, int_div_q;
 logic [31:0] int_sum;                      // the adder alone: the effective address
@@ -1763,7 +1768,7 @@ DSPPC604_int_unit int_unit
 );
 
 // ---- floating-point unit ---------------------------------------------------
-wire is_fpu = (ex_dec.unit == UNIT_FPU);
+assign is_fpu = (ex_dec.unit == UNIT_FPU);
 
 logic [3:0]  fpu_cr;
 logic        fpu_cmp;
@@ -1799,6 +1804,8 @@ wire  fpu_flush  = ex_flush | redir;     // (a misfetched FP operation leaving E
 // it (no redirect can leave with it), the queue with room. Its result,
 // FPSCR effects and CR1 commit at the pop as an operation admitted from ID
 // does; everything behind it then runs in EX, in order with MEM.
+wire seq_miss;
+wire pc_miss;
 assign ex_fp_elig = (COMPLETION_QUEUE != 0) & ex_valid & is_fpu & ex_dec.frd_wr & ~fp_simple_of(ex_dec.fc.op) &
                     ~fp_trap_on & msr[MSR_FP] & ~seq_miss & ~ex_fold & ~ex_cf & ex_first & ex_last & ~x_pre;
 assign completion_push_ex = ex_fp_elig & ex_fpu_req & fpu_ready & ~fpu_req_simple &
@@ -2027,6 +2034,9 @@ function automatic logic pass_ok_of(input dec_t d);
 	             (d.sys == SYS_MTFSB0) | (d.sys == SYS_MTFSB1) | (d.sys == SYS_MCRFS) |
 	             (d.sys == SYS_MFMSR) | (d.sys == SYS_MFSR) | (d.sys == SYS_STWCX_CR);
 endfunction
+logic        mu_falign;     // ... and it is an alignment exception, not a DSI
+logic [31:0] mu_dsisr;
+logic [31:0] mu_dar;
 logic ex_pass_ok_q;
 assign ex_pass_ok = ex_pass_ok_q;
 wire [31:0] next_pc   = is_rfi ? {srr0[31:2], 2'b00} : br_taken ? br_target : ex_seq;
@@ -2083,8 +2093,8 @@ end
 // (the fetch went elsewhere: both candidates compared with the prediction
 // beside the branch decision, which then only selects; rfi redirects anyway)
 wire        tgt_miss  = (br_target != ex_pred);
-wire        seq_miss  = (ex_seq != ex_pred);
-wire        pc_miss   = br_taken ? tgt_miss : (~ex_fold & seq_miss);
+assign      seq_miss  = (ex_seq != ex_pred);
+assign      pc_miss   = br_taken ? tgt_miss : (~ex_fold & seq_miss);
 assign redir    = mem_fault |
                   (ex_leave & (ex_exc | (ex_last & (is_rfi | is_mtmsr | is_xlate | pc_miss))));
 assign btb_rd_redir = ex_valid & ex_last & (is_rfi | is_mtmsr | is_xlate | pc_miss);
@@ -2154,6 +2164,7 @@ always_comb begin
 end
 
 // what may fold the next instruction, and the epoch
+wire x_sc;
 wire fold_epoch_step = ex_leave & ~ex_abort & ((ex_last & is_xlate) | (ex_dec.mem_rd & (ex_dec.cop == CK_ICBI)));
 assign fold_wrap = fold_epoch_step & (&fold_epoch);
 always_ff @(posedge clk) begin
@@ -2280,6 +2291,8 @@ wire       id_mfspr = (id_insn[31:26] == 6'd31) & (id_insn[10:1] == 10'd339);
 wire       id_mtspr = (id_insn[31:26] == 6'd31) & (id_insn[10:1] == 10'd467);
 wire       id_x_spr = (id_mfspr | id_mtspr) & ~spr_known_of(id_spr_n, id_mfspr);
 logic ex_x_spr_q;
+localparam int RS_N = 14;
+logic [RS_N-1:0] ex_rs;
 wire x_spr    = ex_x_spr_q;
 /* synthesis translate_off */
 always_ff @(posedge clk) begin
@@ -2300,7 +2313,7 @@ assign x_pre  = irq_ext | irq_dec | x_isi | fpe_pend | x_priv | x_ill | x_fpu;
 wire        trap_hit = (ex_dec.bo[4] & int_lts) | (ex_dec.bo[3] & ~int_lts & ~int_eq) |
                        (ex_dec.bo[2] & int_eq) |
                        (ex_dec.bo[1] & int_ltu) | (ex_dec.bo[0] & ~int_ltu & ~int_eq);
-wire x_sc     = is_sys & (ex_dec.sys == SYS_SC);
+assign x_sc   = is_sys & (ex_dec.sys == SYS_SC);
 wire x_trap   = is_int & ex_dec.trap & trap_hit_q;
 // the effective address: the adder's sum on its own (every memory access is
 // an add), ahead of the result mux the rotator feeds too; for dcbz, the line
@@ -2411,6 +2424,7 @@ wire [31:0] ecx_dsisr = 32'h00100000 | (ex_dec.mem_wr ? 32'h02000000 : 32'd0);
 wire [31:0] msr_exc = (msr & 32'h00011040) | {31'd0, msr[16]};
 // what msr is written with at this edge (the MMU keeps its own copy of
 // IR and PR from it): the writes below, in their order of precedence
+logic [31:0] msr_next;
 wire [31:0] msr_d = reset ? 32'h00000040 :
                     mem_fault ? msr_exc :
                     (ex_leave & ex_exc) ? msr_exc :
@@ -2436,7 +2450,6 @@ logic [31:0] cr_next;
 logic [31:0] xer_next;
 logic [31:0] lr_next;
 logic [31:0] ctr_next;
-logic [31:0] msr_next;
 
 always_comb begin
 	cr_next    = cr;
@@ -2509,7 +2522,6 @@ end
 // (each unit's own results, or a register read whole, chosen flat by
 // selects registered with the operation, ex_rs: an AND-OR, with neither
 // compares nor the integer unit's own choice in front)
-localparam int RS_N = 14;
 function automatic logic [RS_N-1:0] rs_of(input dec_t d);
 	logic fpu_u, alu_u, mul_u, div_u, sys;
 	fpu_u = (d.unit == UNIT_FPU);
@@ -2528,7 +2540,6 @@ function automatic logic [RS_N-1:0] rs_of(input dec_t d);
 	         sys & (d.sys == SYS_MFFS), sys & (d.sys == SYS_MFCR),            // 4, 3
 	         sys & (d.sys == SYS_MFSPR), sys & (d.sys == SYS_MFMSR), sys & (d.sys == SYS_MFSR)};   // 2, 1, 0
 endfunction
-logic [RS_N-1:0] ex_rs;
 // (the registers read whole first: they are early; the units' results join last)
 (* keep = "true" *) wire [31:0] sys_result = ({32{ex_rs[3]}} & cr) | ({32{ex_rs[2]}} & spr_rdata) |
                          ({32{ex_rs[1]}} & msr) | ({32{ex_rs[0]}} & sr[sr_idx]) | ({32{ex_rs[4]}} & fpscr);
@@ -2832,11 +2843,8 @@ end
 // ============================================================================
 logic        mu_resp;
 logic        mu_fault;
-logic        mu_falign;     // ... and it is an alignment exception, not a DSI
 logic [63:0] mu_rdata;
 logic        mu_rden;
-logic [31:0] mu_dsisr;
-logic [31:0] mu_dar;
 logic [31:0] mu_ea;
 // little-endian mode: a load or store's address munged by its size
 wire [2:0] le_data = ~le_on | (ex_dec.cop != CK_WORD) ? 3'b000 :
