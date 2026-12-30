@@ -105,7 +105,7 @@ module IBMRS6K7248_s3
 // ---- PCI header -------------------------------------------------------------------------
 logic [15:0] pci_cmd;
 logic [7:0]  pci_int_line;
-logic [31:15] rom_base;                  // PCI 30: the BIOS ROM base the 864 has (32 KB, as 86Box's S3); no ROM behind it here
+logic [31:15] rom_base;                  // PCI 30: expansion ROM base (32 KB window, unpopulated)
 logic        rom_en;
 logic [7:0]  cr [128];              // (the ones the logic reads stay registers; the rest are only read back:)
 logic        ge_busy, pt_ready;
