@@ -457,8 +457,40 @@ public:
 			emit(o, op_rfi());
 		};
 		emit_exc_handler(0x200, 0x200, false); // MCHK -> RAM[0x200]=0x200, RAM[0x204]=SRR1
+		emit_exc_handler(0x300, 0x230, false); // DSI  -> RAM[0x230]=0x300, RAM[0x234]=SRR1 (advances SRR0+4 below)
 		emit_exc_handler(0x500, 0x210, true);  // EXT  -> RAM[0x210]=0x500, RAM[0x214]=SRR1
+		emit_exc_handler(0x700, 0x240, false); // PROG -> RAM[0x240]=0x700, RAM[0x244]=SRR1
+		emit_exc_handler(0x800, 0x250, false); // FPU  -> RAM[0x250]=0x800, RAM[0x254]=SRR1
 		emit_exc_handler(0x900, 0x220, true);  // DEC  -> RAM[0x220]=0x900, RAM[0x224]=SRR1
+		emit_exc_handler(0xD00, 0x260, false); // TRC  -> RAM[0x260]=0xD00, RAM[0x264]=SRR1
+
+		// Custom skipping handlers for 0x300, 0x700, 0x800, 0xD00 (record vec/SRR0/SRR1/DSISR & advance SRR0+4 or clear SE)
+		auto emit_skip_handler = [&](uint32_t vec, uint32_t slot_off, bool adv_srr0, bool clr_se, bool clr_fe) {
+			uint32_t o = vec;
+			emit(o, op_addi(20, 0, int16_t(slot_off)));
+			emit(o, op_addi(21, 0, int16_t(vec)));
+			emit(o, op_stw(21, 20, 0));
+			emit(o, op_mfspr(21, 27)); // SRR1
+			emit(o, op_stw(21, 20, 4));
+			emit(o, op_mfspr(21, 26)); // SRR0
+			emit(o, op_stw(21, 20, 8));
+			emit(o, op_mfspr(21, 18)); // DSISR
+			emit(o, op_stw(21, 20, 12));
+			if (adv_srr0) {
+				emit(o, op_mfspr(21, 26));
+				emit(o, op_addi(21, 21, 4));
+				emit(o, op_mtspr(26, 21));
+			}
+			if (clr_se || clr_fe) {
+				emit(o, op_addi(21, 0, 0x1040)); // ME | IP (clears PR, SE, FE0, FE1)
+				emit(o, op_mtspr(27, 21));
+			}
+			emit(o, op_rfi());
+		};
+		emit_skip_handler(0x300, 0x230, true,  false, false);
+		emit_skip_handler(0x700, 0x240, true,  true,  true);
+		emit_skip_handler(0x800, 0x250, true,  false, false);
+		emit_skip_handler(0xD00, 0x260, false, true,  false);
 
 		// Main test program at 0x100 -> branches to 0x1000
 		uint32_t o = 0x100;
@@ -476,6 +508,61 @@ public:
 		// (A) Read live HID1 (SPR 1009) -> RAM[0x300]
 		emit(o, op_mfspr(4, 1009));
 		emit(o, op_stw(4, 0, 0x300));
+
+		// (A2) Same-parity dual-GPR lwzu r4, 8(r10) under MSR[SE]=1 (0x0D00 trace)!
+		// Both r4 (even) and r10 (even) MUST commit before 0x0D00 enters handler!
+		emit(o, op_addi(10, 0, 0x0400));
+		emit(o, op_addis(11, 0, int16_t(0xAB12)));
+		emit(o, op_ori(11, 11, 0xCD34));
+		emit(o, op_stw(11, 10, 8));
+		emit(o, op_addi(4, 0, 0));
+		// Enter MSR[SE]=1 via rfi directly to lwzu r4, 8(r10)
+		uint32_t lwzu_pc = ROM_BASE + o + 24;
+		emit(o, op_addis(14, 0, int16_t(lwzu_pc >> 16)));
+		emit(o, op_ori(14, 14, uint16_t(lwzu_pc & 0xFFFFu)));
+		emit(o, op_mtspr(26, 14));
+		emit(o, op_ori(14, 0, 0x1440)); // ME | SE | IP
+		emit(o, op_mtspr(27, 14));
+		emit(o, op_rfi());
+		// lwzu r4, 8(r10): opcode 33, rD=4, rA=10, imm=8
+		emit(o, (33u << 26) | (4u << 21) | (10u << 16) | 8u);
+		// Store r4 -> RAM[0x320], r10 -> RAM[0x324] (immediately after 0x0D00 returns!)
+		emit(o, op_stw(4, 0, 0x320));
+		emit(o, op_stw(10, 0, 0x324));
+
+		// (A3) User-mode (MSR[PR]=1) unimplemented SPR (999) MUST raise 0x0700 Illegal (0x00080000), NOT Priv (0x00040000)!
+		uint32_t uspr_pc = ROM_BASE + o + 24;
+		emit(o, op_addis(14, 0, int16_t(uspr_pc >> 16)));
+		emit(o, op_ori(14, 14, uint16_t(uspr_pc & 0xFFFFu)));
+		emit(o, op_mtspr(26, 14));
+		emit(o, op_ori(14, 0, 0x5040)); // PR | ME | IP
+		emit(o, op_mtspr(27, 14));
+		emit(o, op_rfi());
+		emit(o, op_mfspr(15, 999)); // SPR 999 has spr[4]=1 (priv bit set), unimplemented -> Illegal!
+		// Handler returns in supervisor mode (PR cleared) to next instruction:
+		// (A4) eciwx (EAR[E]=0) -> 0x0300 DSI with DSISR=0x00100000
+		emit(o, (31u << 26) | (15u << 21) | (0u << 16) | (10u << 11) | (310u << 1)); // eciwx r15, 0, r10
+		// (A5) FP unavailable (MSR[FP]=0) -> 0x0800
+		emit(o, (63u << 26) | (1u << 21) | (1u << 16) | (1u << 11) | (21u << 1)); // fadd f1, f1, f1
+		// (A6) lswx / stswx with XER=0 (no-op) and XER=13 (4 words)
+		emit(o, op_addi(14, 0, 0));
+		emit(o, op_mtspr(1, 14)); // XER = 0
+		emit(o, op_addi(16, 0, 0x777));
+		emit(o, (31u << 26) | (16u << 21) | (0u << 16) | (10u << 11) | (533u << 1)); // lswx r16, 0, r10 (XER=0 -> r16 untouched!)
+		emit(o, op_stw(16, 0, 0x328));
+		emit(o, op_addi(14, 0, 7));
+		emit(o, op_mtspr(1, 14)); // XER = 7
+		emit(o, op_addis(16, 0, int16_t(0x1122)));
+		emit(o, op_ori(16, 16, 0x3344));
+		emit(o, op_addis(17, 0, int16_t(0x5566)));
+		emit(o, op_ori(17, 17, 0x7788));
+		emit(o, op_addi(18, 0, 0x0440));
+		emit(o, (31u << 26) | (16u << 21) | (0u << 16) | (18u << 11) | (661u << 1)); // stswx r16, 0, r18 (7 bytes)
+		emit(o, op_addi(19, 0, 0));
+		emit(o, op_addi(22, 0, 0));
+		emit(o, (31u << 26) | (19u << 21) | (0u << 16) | (18u << 11) | (533u << 1)); // lswx r19, 0, r18 (7 bytes -> r19=11223344, r20=55667700)
+		emit(o, op_stw(19, 0, 0x32C));
+		emit(o, op_stw(20, 0, 0x330));
 
 		// (B) Dirty L1D write to RAM[0x4000] = 0xCAFEBABE, then signal stage 1 at RAM[0x304]
 		emit(o, op_addis(5, 0, 0x4000 >> 16));
@@ -568,6 +655,39 @@ public:
 			std::fprintf(stderr, "FAIL: HID1 got 0x%08x expected 0xA0000000\n", rd_ram32(0x300));
 			return false;
 		}
+		// Check (A2) same-parity lwzu under MSR[SE]=1 trace
+		if (!issue_directed_snoop(0x320, false) || !issue_directed_snoop(0x260, false) ||
+		    !issue_directed_snoop(0x240, false) || !issue_directed_snoop(0x230, false) ||
+		    !issue_directed_snoop(0x250, false)) return false;
+		if (rd_ram32(0x260) != 0xD00u || rd_ram32(0x320) != 0xAB12CD34u || rd_ram32(0x324) != 0x0408u) {
+			std::fprintf(stderr, "FAIL: same-parity lwzu+SE vec=0x%x r4=0x%08x r10=0x%08x\n",
+			             rd_ram32(0x260), rd_ram32(0x320), rd_ram32(0x324));
+			return false;
+		}
+		// Check (A3) user-mode unimplemented SPR 999 -> 0x0700 Illegal (SRR1[12]=0x00080000, NOT Priv 0x00040000)
+		if (rd_ram32(0x240) != 0x700u || (rd_ram32(0x244) & 0x000C0000u) != 0x00080000u) {
+			std::fprintf(stderr, "FAIL: user-mode illegal SPR 999 vec=0x%x srr1=0x%08x\n",
+			             rd_ram32(0x240), rd_ram32(0x244));
+			return false;
+		}
+		// Check (A4) eciwx (EAR[E]=0) -> 0x0300 DSI DSISR=0x00100000
+		if (rd_ram32(0x230) != 0x300u || rd_ram32(0x23C) != 0x00100000u) {
+			std::fprintf(stderr, "FAIL: eciwx DSI vec=0x%x dsisr=0x%08x\n",
+			             rd_ram32(0x230), rd_ram32(0x23C));
+			return false;
+		}
+		// Check (A5) FP unavailable -> 0x0800
+		if (rd_ram32(0x250) != 0x800u) {
+			std::fprintf(stderr, "FAIL: FP unavail vec=0x%x\n", rd_ram32(0x250));
+			return false;
+		}
+		// Check (A6) lswx/stswx XER=0 and XER=7
+		if (rd_ram32(0x328) != 0x777u || rd_ram32(0x32C) != 0x11223344u || rd_ram32(0x330) != 0x55667700u) {
+			std::fprintf(stderr, "FAIL: lswx/stswx r16=0x%08x r19=0x%08x r20=0x%08x\n",
+			             rd_ram32(0x328), rd_ram32(0x32C), rd_ram32(0x330));
+			return false;
+		}
+		std::printf("  [PASS] Same-parity lwzu+SE, user-mode illegal SPR, eciwx DSI, FP-unavail 0x0800, lswx/stswx\n");
 
 		// Test fetch_pause -> cpu_quiescent handshake!
 		dut->fetch_pause = 1;

@@ -1427,7 +1427,7 @@ always_comb begin
 	ex_out_pkt.is_lwarx     = ~ex_pre_exc & ex_dec.mem_rd & (ex_dec.resv == RESV_SET);
 	ex_out_pkt.is_stwcx     = ~ex_pre_exc & ex_dec.mem_wr & (ex_dec.resv == RESV_STORE);
 	ex_out_pkt.is_icbi      = ~ex_pre_exc & ex_is_icbi;
-	ex_out_pkt.is_sys       = ~ex_pre_exc & ex_is_sys;
+	ex_out_pkt.is_sys       = ~rf_ex_pkt.isi_fault & ~rf_ex_pkt.illegal & ex_is_sys;
 	ex_out_pkt.sys_op       = 5'(ex_dec.sys);
 	ex_out_pkt.is_sys_rd    = ~ex_pre_exc & ex_is_sys_rd;
 	ex_out_pkt.is_mffs      = ~ex_pre_exc & ex_is_mffs;
