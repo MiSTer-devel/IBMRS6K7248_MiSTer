@@ -16,8 +16,7 @@ CPU  := $(HERE)../rtl/DSPPC604
 MACH := $(HERE)../rtl/machine
 
 CPU_SRCS  := $(addprefix $(CPU)/,$(shell grep -o '[A-Za-z0-9_]*\.sv' $(CPU)/DSPPC604.qip))
-# the SDRAM controller is the board's; the bench answers the crossing's far side itself
-MACH_SRCS := $(addprefix $(MACH)/,$(filter-out IBMRS6K7248_sdram.sv,$(shell grep -o '[A-Za-z0-9_]*\.sv' $(MACH)/IBMRS6K7248_machine.qip)))
+MACH_SRCS := $(addprefix $(MACH)/,$(shell grep -o '[A-Za-z0-9_]*\.sv' $(MACH)/IBMRS6K7248_machine.qip))
 
 # (PROCASSINIT and MULTIDRIVEN: Verilator 5.04x's lint of registers given an initial value, the
 #  UART's and the RTC's, which the FPGA honours; 5.028 did not flag them)
