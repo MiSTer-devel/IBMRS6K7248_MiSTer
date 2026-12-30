@@ -425,9 +425,7 @@ wb_commit_t  wr_q;
 (* preserve *) logic wr_phase2_q;
 logic [5:0]  wr_phase2_rd_q;
 logic [31:0] wr_phase2_data_q;
-(* preserve *) logic flush_q;
-(* preserve *) logic flush_fe_q;
-(* preserve *) logic flush_dc_q;
+logic        flush_q;
 logic [31:0] redir_pc_q;
 br_upd_t     br_upd_q;
 logic        sb_commit_q;
@@ -810,7 +808,7 @@ ppc604_if_vipt #(
 	.iabr         (wb_iabr),
 	.fetch_pause  (internal_fetch_pause),
 	.if_idle      (if_idle),
-	.redir_valid  (flush_fe_q),
+	.redir_valid  (flush_q),
 	.redir_pc     (redir_pc_q),
 	.br_upd       (br_upd_q),
 	.if1_req      (if1_req),
@@ -840,14 +838,14 @@ ppc604_if_vipt #(
 );
 
 // 1-FF decoupling handshake to u_id_rf (severs D-cache/EX/WB stalls from RF!)
-assign ex_ready_to_rf = ~is_skid_v & ~flush_fe_q;
+assign ex_ready_to_rf = ~is_skid_v & ~flush_q;
 
 ppc604_id_rf #(
 	.AUTO_SCOREBOARD (1'b0)
 ) u_id_rf (
 	.clk              (clk),
 	.reset            (reset),
-	.flush            (flush_fe_q),
+	.flush            (flush_q),
 	.xer_byte_cnt     (wb_xer[6:0]),
 	.fq_valid         (fq_valid),
 	.fq_pkt           (fq_pkt),
@@ -1395,33 +1393,34 @@ wire wb_stall_fast = (wb_q.valid & wb_q.same_parity_dual) | wb_lfs_pend_q;
 assign lfs_valid_i = wb_lfs_pend_q & wb_lfs_is_den & (lfs_st == 2'd0) & ~flush_q;
 assign lfs_word_i  = wb_q.rd_val[31:0];
 
-// D2 / D1 / EX / IS advance controls
-wire d2_slot_ready = ~d2_q.valid | (~wb_stall_fast & (~d2_q.is_mem | dc_d2_resp_valid));
-wire d2_advance    = d2_q.valid & d2_slot_ready & ~flush_q;
-wire d1_slot_ready = ~d1_q.valid | d2_slot_ready;
-wire d1_advance    = d1_q.valid & d2_slot_ready & ~flush_q;
+// D2 / D1 / EX / IS advance controls (pure-FF d1_fast_free severs u_dcache D2->EX loop!)
+wire d2_slot_ready    = ~d2_q.valid | (~wb_stall_fast & (~d2_q.is_mem | dc_d2_resp_valid));
+wire d2_advance       = d2_q.valid & d2_slot_ready & ~flush_q;
+wire d1_slot_ready    = ~d1_q.valid | d2_slot_ready;
+wire d1_advance       = d1_q.valid & d2_slot_ready & ~flush_q;
 
-wire ex_unit_done  = ex_q.pre_exc ? 1'b1 :
-                     ex_q.is_mul  ? (mul_st == 2'd2) :
-                     ex_q.is_div  ? (div_st & div_done) :
-                     ex_q.is_fpu  ? (fpu_st & fpu_resp_valid) :
-                     ex_q.is_fsys ? (((fsys_st == 2'd2) & fsys_resp_valid) | (fsys_st == 2'd3)) :
-                                    1'b1;
+wire ex_unit_done     = ex_q.pre_exc ? 1'b1 :
+                        ex_q.is_mul  ? (mul_st == 2'd2) :
+                        ex_q.is_div  ? (div_st & div_done) :
+                        ex_q.is_fpu  ? (fpu_st & fpu_resp_valid) :
+                        ex_q.is_fsys ? (((fsys_st == 2'd2) & fsys_resp_valid) | (fsys_st == 2'd3)) :
+                                       1'b1;
 
-wire ex_can_leave  = ex_q.valid & ex_unit_done & d1_slot_ready & (~ex_q.is_mem | dc_ex_ready) & ~flush_q;
+// Pure-FF d1_fast_free guarantees d1_slot_ready==1 with ZERO dc_d2_resp_valid feedback into EX/IS/FPU/L1D!
+wire d1_fast_free     = ~d1_q.valid | ~d2_q.valid | (~wb_stall_fast & ~d2_q.is_mem);
+wire ex_non_mem_leave = ex_q.valid & ~ex_q.is_mem & ex_unit_done & d1_fast_free & ~flush_q;
+wire ex_can_leave     = ex_q.valid & ex_unit_done & d1_fast_free & (~ex_q.is_mem | dc_ex_ready) & ~flush_q;
 
 // Pure-FF IS->EX admission: completely severs u_dcache (dc_ex_ready/dc_d2_resp_valid) from IS/is_pkt/ex_q payload!
-// Whenever ex_q.valid & is_ex_ready, ex_can_leave is guaranteed 1 (asserted in simulation).
-wire d1_fast_free  = ~d1_q.valid | ~d2_q.valid | (~wb_stall_fast & ~d2_q.is_mem);
-wire is_ex_ready   = ~ex_q.valid | (~ex_q.is_mem & ex_unit_done & d1_fast_free & ~flush_q);
-wire is_can_leave  = is_ready_go & is_ex_ready;
-wire is_adv        = ~is_v | is_can_leave;
+wire is_ex_ready      = ~ex_q.valid | ex_non_mem_leave;
+wire is_can_leave     = is_ready_go & is_ex_ready;
+wire is_adv           = ~is_v | is_can_leave;
 
-assign div_ack        = ex_can_leave & ex_q.is_div;
-assign fpu_resp_ready = ex_can_leave & ex_q.is_fpu;
+assign div_ack        = ex_non_mem_leave & ex_q.is_div;
+assign fpu_resp_ready = ex_non_mem_leave & ex_q.is_fpu;
 
-// D-cache EX launch (100% FF-driven EA, wdata, and controls; dedicated local flush_dc_q!) and D2 retirement handshakes
-assign dc_ex_valid     = ex_q.valid & ex_q.is_mem & d1_slot_ready & ~flush_dc_q;
+// D-cache EX launch (100% FF-driven EA, wdata, and controls; ZERO dc_d2_resp_valid loop!) and D2 retirement handshakes
+assign dc_ex_valid    = ex_q.valid & ex_q.is_mem & d1_fast_free & ~flush_q;
 assign dc_ex_ea        = ex_q.ea;
 assign dc_ex_insn      = ex_q.insn;
 assign dc_ex_we        = ex_q.is_mem_wr;
@@ -1439,9 +1438,9 @@ assign dc_ex_is_ext    = ex_q.mem_ext;
 assign dc_ex_resv      = ex_q.mem_resv;
 assign dc_ex_wdata     = ex_q.wdata;
 
-assign dc_wb_ready      = d2_q.valid & d2_q.is_mem & ~wb_stall_fast & ~flush_dc_q;
+assign dc_wb_ready      = d2_q.valid & d2_q.is_mem & ~wb_stall_fast & ~flush_q;
 assign dc_wb_older_busy = wb_q.valid | (d2_q.valid & ~d2_q.is_mem) |
-                          sb_commit_q | flush_dc_q | bus_mchk_err | mchk_seen_q;
+                          sb_commit_q | flush_q | bus_mchk_err | mchk_seen_q;
 
 // =========================================================================
 // Memory Subsystem: ppc604_mmu + ppc604_dcache_vipt
@@ -1481,7 +1480,7 @@ ppc604_mmu u_mmu (
 	.ex_d1_is_resv  (mmu_d_is_resv),
 	.ex_d1_is_ext   (mmu_d_is_ext),
 	.ear_enable     (wb_ear[31]),
-	.d_flush        (flush_dc_q),
+	.d_flush        (flush_q),
 	.d1_valid       (mmu_d1_valid),
 	.d1_hit         (mmu_d1_hit),
 	.d1_miss        (mmu_d1_miss),
@@ -1567,7 +1566,7 @@ ppc604_dcache_vipt u_dcache (
 	.d2_dsisr           (dc_d2_dsisr),
 	.d2_dar             (dc_d2_dar),
 	.wb_store_commit    (sb_commit_q),
-	.wb_flush           (flush_dc_q),
+	.wb_flush           (flush_q),
 	.icbi_req           (dc_icbi_req),
 	.icbi_addr          (dc_icbi_addr),
 	.icbi_ack           (dc_icbi_ack),
@@ -2114,8 +2113,6 @@ always_ff @(posedge clk) begin
 		wr_phase2_rd_q      <= 6'd0;
 		wr_phase2_data_q    <= 32'd0;
 		flush_q             <= 1'b0;
-		flush_fe_q          <= 1'b0;
-		flush_dc_q          <= 1'b0;
 		redir_pc_q          <= reset_pc;
 		br_upd_q            <= '0;
 		sb_commit_q         <= 1'b0;
@@ -2183,8 +2180,6 @@ always_ff @(posedge clk) begin
 
 		// Registered post-WB (WR) outputs (survive flush_q because already committed!)
 		flush_q             <= wb_redir_now;
-		flush_fe_q          <= wb_redir_now;
-		flush_dc_q          <= wb_redir_now;
 		if (wb_redir_now)
 			redir_pc_q      <= wb_spr_redir_valid ? wb_spr_redir_pc : wb_q.next_pc;
 		sb_commit_q         <= wb_spr_sb_commit;
@@ -2295,8 +2290,8 @@ always_ff @(posedge clk) begin
 			fpu_st         <= 1'b0;
 			fsys_st        <= 2'd0;
 		end else begin
-			// EX multi-cycle unit FSMs
-			if (ex_can_leave) begin
+			// EX multi-cycle unit FSMs (pure non-mem: zero u_dcache wires!)
+			if (ex_non_mem_leave) begin
 				mul_st  <= 2'd0;
 				div_st  <= 1'b0;
 				fpu_st  <= 1'b0;
@@ -2434,13 +2429,12 @@ always_ff @(posedge clk) begin
 					d1_fwd_v         <= 1'b0;
 					d1_fwd_use_alu_q <= 1'b0;
 				end
-				// Single-port FPR forwarding register driven directly from fpu_result (0 ALU cone!)
+				// Single-port FPR forwarding register driven directly from fpu_result (0 u_dcache/ALU cone!)
 				if (ex_out_pkt.rd_we & ex_out_pkt.rd_is_fp & ~ex_out_pkt.is_mem_rd & ~ex_out_pkt.is_mffs) begin
-					d1_ffwd_v    <= 1'b1;
-					d1_ffwd_idx  <= ex_out_pkt.rd[4:0];
-					d1_ffwd_data <= fpu_result;
+					d1_ffwd_v   <= 1'b1;
+					d1_ffwd_idx <= ex_out_pkt.rd[4:0];
 				end else begin
-					d1_ffwd_v    <= 1'b0;
+					d1_ffwd_v   <= 1'b0;
 				end
 			end else if (d1_advance) begin
 				d1_q.valid    <= 1'b0;
@@ -2449,6 +2443,9 @@ always_ff @(posedge clk) begin
 				d1_fwd_v      <= 1'b0;
 				d1_ffwd_v     <= 1'b0;
 			end
+			// Pure non-mem FPU forwarding payload capture (zero dc_ex_ready / dc_d2_resp_valid!)
+			if (ex_non_mem_leave & ex_q.is_fpu)
+				d1_ffwd_data <= fpu_result;
 
 			// IS -> EX advance: is_ex_ready is 100% pure-FF (zero u_dcache wires on ex_q payload / is_pkt!)
 			if (is_ex_ready) begin
@@ -2635,6 +2632,8 @@ always_ff @(posedge clk) begin
 			$fatal(1, "ppc604_core: older_fbusy_q mismatch");
 		if (ex_q.valid & is_ex_ready & ~ex_can_leave)
 			$fatal(1, "ppc604_core: is_ex_ready asserted while ex_q stalled");
+		if (ex_can_leave & ~d1_slot_ready)
+			$fatal(1, "ppc604_core: ex_can_leave asserted while d1_slot_ready=0");
 		if (ex_q.valid & ex_q.is_mem & ~ex_unit_done)
 			$fatal(1, "ppc604_core: memory op in EX with ex_unit_done=0");
 		if (~wr_q.valid & (wr_q.gpr_we0 | wr_q.gpr_we1 | wr_q.fpr_we))
