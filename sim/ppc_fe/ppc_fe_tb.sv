@@ -191,6 +191,8 @@ module ppc_fe_tb
 	output logic [3:0]   rf_ex_mem_n,
 	output logic [4:0]   rf_ex_frd,
 	output logic         rf_ex_frd_wr,
+	output logic [1:0]   rf_ex_br,
+	output logic [4:0]   rf_ex_bo,
 	output logic [31:0]  rf_ex_op_a,
 	output logic [31:0]  rf_ex_op_b,
 	output logic [31:0]  rf_ex_op_c,
@@ -425,6 +427,8 @@ module ppc_fe_tb
 	assign rf_ex_mem_n     = rf_ex_s.dec.mem_n;
 	assign rf_ex_frd       = rf_ex_s.dec.frd;
 	assign rf_ex_frd_wr    = rf_ex_s.dec.frd_wr;
+	assign rf_ex_br        = rf_ex_s.dec.br;
+	assign rf_ex_bo        = rf_ex_s.dec.bo;
 	assign rf_ex_op_a      = rf_ex_s.op_a;
 	assign rf_ex_op_b      = rf_ex_s.op_b;
 	assign rf_ex_op_c      = rf_ex_s.op_c;
