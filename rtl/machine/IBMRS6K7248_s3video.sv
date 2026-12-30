@@ -61,7 +61,7 @@
 module IBMRS6K7248_s3video
 #(
 	parameter int unsigned CLKV_HZ  = 100_000_000,
-	parameter logic [28:0] DDR_BASE = 29'h0600_0000     // byte 3000_0000, in 64-bit words
+	parameter logic [28:0] DDR_BASE = 29'h0480_0000     // byte 2400_0000, in 64-bit words
 )
 (
 	input  logic         clk,             // the video clock: the memory clock
