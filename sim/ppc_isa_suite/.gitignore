@@ -1,0 +1,6 @@
+*.o
+*.elf
+*.bin
+*.rom
+*.log
+com1_*.txt
