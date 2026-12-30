@@ -716,14 +716,18 @@ wire mem_grant_d = mem_active_q ?  mem_owner_q : dc_mem_req;
 wire mem_grant_i = mem_active_q ? ~mem_owner_q : (~dc_mem_req & ic_mem_req);
 
 assign mem_req    = mem_grant_d ? dc_mem_req   : (mem_grant_i ? ic_mem_req   : 1'b0);
-assign mem_we     = mem_grant_d ? dc_mem_we    : 1'b0;
+assign mem_we     = mem_grant_d & dc_mem_we;
 assign mem_line   = mem_grant_d ? dc_mem_line  : (mem_grant_i ? ic_mem_line  : 1'b0);
-assign mem_dcbz   = mem_grant_d ? dc_mem_dcbz  : 1'b0;
+assign mem_dcbz   = mem_grant_d & dc_mem_dcbz;
 assign mem_addr   = mem_grant_d ? dc_mem_addr  : ic_mem_addr;
 assign mem_be     = mem_grant_d ? dc_mem_be    : ic_mem_be;
-assign mem_wdata  = mem_grant_d ? dc_mem_wdata : 256'd0;
-assign dc_mem_ack = mem_grant_d & mem_ack;
-assign ic_mem_ack = mem_grant_i & mem_ack;
+// L1I never writes (mem_we==0 on I-grants), so drive mem_wdata directly (removes 256 loads off mem_grant_d!)
+assign mem_wdata  = dc_mem_wdata;
+// Local unshared ack gates so u_dcache/u_if placement isn't pulled to top-level mem_* pins
+(* keep = 1 *) wire dc_mem_ack_loc = (mem_active_q ?  mem_owner_q : dc_mem_req) & mem_ack;
+(* keep = 1 *) wire ic_mem_ack_loc = (mem_active_q ? ~mem_owner_q : (~dc_mem_req & ic_mem_req)) & mem_ack;
+assign dc_mem_ack = dc_mem_ack_loc;
+assign ic_mem_ack = ic_mem_ack_loc;
 
 always_ff @(posedge clk) begin
 	if (reset) begin
