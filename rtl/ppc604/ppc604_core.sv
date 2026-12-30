@@ -395,6 +395,7 @@ logic [63:0] rf_hold_fa, rf_hold_fb, rf_hold_fc;
 // EX / D1 / D2 / WB pipeline stage registers
 ex_op_t      ex_q;
 (* preserve *) logic [31:0] ex_alu_a_q, ex_alu_b_q;
+(* preserve *) logic        ex_alu_sh_reg_q;
 pipe_op_t    d1_q, d2_q, wb_q;
 logic [31:0] d1_alu_res_q;
 logic [3:0]  d1_alu_cr_q;
@@ -1190,7 +1191,7 @@ ppc604_alu_rot u_alu_rot (
 	.log_inv_b       (ex_q.log_inv_b),
 	.log_inv_out     (ex_q.log_inv_out),
 	.rot_op          (ex_q.rot_op),
-	.sh_reg          (ex_q.sh_reg),
+	.sh_reg          (ex_alu_sh_reg_q),
 	.sh              (ex_q.sh),
 	.prefetched_mask (ex_q.rot_mask),
 	.ext_byte        (ex_q.ext_byte),
@@ -2015,6 +2016,7 @@ always_ff @(posedge clk) begin
 		ex_q                <= '0;
 		ex_alu_a_q          <= 32'd0;
 		ex_alu_b_q          <= 32'd0;
+		ex_alu_sh_reg_q     <= 1'b0;
 		d1_q                <= '0;
 		d1_alu_res_q        <= 32'd0;
 		d1_alu_cr_q         <= 4'd0;
@@ -2266,6 +2268,11 @@ always_ff @(posedge clk) begin
 			end
 
 			// D2 -> WB advance: 1-LUT dc_d2_rdata capture; lfs formats in WB before committing!
+			// wb_fwd_idx/wb_fwd_data capture on pure-FF ~wb_lfs_pend_q (ZERO d2_advance / dc_d2_resp_valid ENA!)
+			if (~wb_lfs_pend_q) begin
+				wb_fwd_idx  <= d2_q.upd_we ? d2_q.upd_ra  : d2_q.rd;
+				wb_fwd_data <= d2_q.upd_we ? d2_q.upd_val : d2_q.rd_val[31:0];
+			end
 			if (wb_lfs_pend_q) begin
 				if (~wb_lfs_is_den) begin
 					wb_q.rd_val     <= lfs_fast_s2d(wb_q.rd_val[31:0]);
@@ -2291,18 +2298,8 @@ always_ff @(posedge clk) begin
 				wb_lfs_pend_q   <= d2_next_lfs_w;
 				wb_spr_v_q      <= ~d2_next_lfs_w;
 				wb_spr_v_core_q <= ~d2_next_lfs_w;
-				// Single-port pre-muxed WB GPR forward (loads blocked by older_gbusy_q -> zero dc_d2_rdata cone!)
-				if (d2_q.upd_we) begin
-					wb_fwd_v    <= 1'b1;
-					wb_fwd_idx  <= d2_q.upd_ra;
-					wb_fwd_data <= d2_q.upd_val;
-				end else if (d2_q.rd_we & ~d2_q.rd_is_fp & ~d2_q.is_mem_rd & ~d2_q.is_sys_rd) begin
-					wb_fwd_v    <= 1'b1;
-					wb_fwd_idx  <= d2_q.rd;
-					wb_fwd_data <= d2_q.rd_val[31:0];
-				end else begin
-					wb_fwd_v    <= 1'b0;
-				end
+				// Single-port pre-muxed WB GPR forward valid (loads blocked by older_gbusy_q!)
+				wb_fwd_v        <= d2_q.upd_we | (d2_q.rd_we & ~d2_q.rd_is_fp & ~d2_q.is_mem_rd & ~d2_q.is_sys_rd);
 				wb_fpr_fwd_v_q  <= d2_q.rd_we & d2_q.rd_is_fp & ~d2_q.is_mffs & ~(d2_q.is_mem_rd & d2_q.is_fsgl);
 				lfs_st          <= 2'd0;
 				if (d2_q.is_mem_rd)
@@ -2393,10 +2390,11 @@ always_ff @(posedge clk) begin
 			// When a memory op leaves EX (~is_ex_ready & ex_can_leave), only 1-bit ex_q.valid clears; masks hold
 			// harmlessly for 1 cycle until is_ex_ready==1 overwrites them on the very next cycle!
 			if (is_ex_ready) begin
-				ex_q          <= is_to_ex_pkt;
-				ex_alu_a_q    <= is_op_a;
-				ex_alu_b_q    <= is_op_b;
-				ex_q.valid    <= is_ready_go;
+				ex_q            <= is_to_ex_pkt;
+				ex_alu_a_q      <= is_op_a;
+				ex_alu_b_q      <= is_op_b;
+				ex_alu_sh_reg_q <= is_dec.ic.sh_reg;
+				ex_q.valid      <= is_ready_go;
 				ex_wr_gmask_q <= is_ready_go ? is_ex_gmask_w    : 33'd0;
 				ex_wr_fmask_q <= is_ready_go ? is_ex_fmask_w    : 32'd0;
 				ex_ld_gmask_q <= is_ready_go ? is_ex_ld_gmask_w : 33'd0;
@@ -2632,7 +2630,7 @@ wire _unused_core_ok = &{
 	wb_tbl, wb_tbu, wb_dec, wb_dec_pending, wb_pmu_irq_pending,
 	wb_mmcr0, wb_mmcr1, wb_pmc1, wb_pmc2, wb_pmc3, wb_pmc4, wb_sia, wb_sda,
 	is_pkt.cr_select, is_skid_pkt.cr_select, rf_ex_pkt.cr_select,
-	ex_q.is_sys,
+	ex_q.is_sys, ex_q.sh_reg,
 	d1_q.store_alloc, d1_q.mem_exc, d1_q.mem_exc_align, d1_q.mem_dar, d1_q.mem_dsisr, d1_q.same_parity_dual,
 	d2_q.store_alloc, d2_q.mem_exc, d2_q.mem_exc_align, d2_q.mem_dar, d2_q.mem_dsisr, d2_q.same_parity_dual,
 	wb_q.is_mem, wb_q.is_mem_rd, wb_q.is_mem_wr, wb_q.is_fsgl, wb_q.is_stwcx
