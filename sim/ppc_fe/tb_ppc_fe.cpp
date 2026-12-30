@@ -1144,6 +1144,326 @@ static void test_le_branch_fold_itt_and_iabr(FeHarness& h) {
 	std::printf("  PASS: MSR[LE] XOR-4, 0-cycle fold/cf, epoch guard, ITT indirect & dual-stack RAS verified.\n");
 }
 
+static void test_directed_audit_regressions(FeHarness& h) {
+	std::printf("[TEST 5] Directed Audit Regressions (dec.bo, mid-fill/same-cycle icbi/snoop, was_fold, d2_stall)...\n");
+
+	// 5a. Verify dec.bo on forward/backward unconditional b (BO=10100) and bcctr 0,0 (forced BO[2]=1)
+	h.reset_dut(0x00009000u, true, true);
+	h.top->use_ext_fq = 1;
+
+	struct BoCase { uint32_t pc; uint32_t insn; uint8_t exp_br; uint8_t exp_bo; };
+	const BoCase bo_cases[] = {
+		{ 0x9000u, enc_b(0x20, false),        1u, 0x14u }, // forward b +0x20 (insn[25:21]=0) -> BO=10100
+		{ 0x9004u, enc_b(-0x20, true),        1u, 0x14u }, // backward bl -0x20 (insn[25:21]=31) -> BO=10100
+		{ 0x9008u, enc_bcctr(0, 0, false),    3u, 0x04u }, // bcctr 0,0 -> forced BO[2]=1 (00100)
+		{ 0x900Cu, enc_bcctr(0x10, 3, true),  3u, 0x14u }, // bcctrl 16,3 -> forced BO[2]=1 (10100)
+		{ 0x9010u, enc_bclr(0, 0, false),     2u, 0x00u }  // bclr 0,0 -> BO[2] stays 0
+	};
+	size_t bi = 0, seen_bo = 0;
+	for (int c = 0; c < 30 && seen_bo < 5; c++) {
+		if (bi < 5) {
+			h.top->ext_fq_valid = 1;
+			h.top->ext_fq_pc    = bo_cases[bi].pc;
+			h.top->ext_fq_insn  = bo_cases[bi].insn;
+		} else {
+			h.top->ext_fq_valid = 0;
+		}
+		h.top->eval();
+		bool fire = h.top->ext_fq_valid && h.top->ext_fq_ready;
+		if (h.top->rf_ex_valid) {
+			assert(h.top->rf_ex_pc == bo_cases[seen_bo].pc);
+			assert(h.top->rf_ex_br == bo_cases[seen_bo].exp_br);
+			assert(h.top->rf_ex_bo == bo_cases[seen_bo].exp_bo);
+			seen_bo++;
+		}
+		h.tick();
+		if (fire) bi++;
+	}
+	h.top->ext_fq_valid = 0;
+	assert(seen_bo == 5);
+
+	// Sweep 2,048 randomized & structured PowerPC opcodes through ID to exercise the full 223-bit fq_dec_chk == fq_dec_raw assertion
+	uint32_t lfsr = 0x1D604F01u;
+	for (int k = 0; k < 2048; k++) {
+		lfsr = (lfsr >> 1) ^ (-(lfsr & 1u) & 0xD0000001u);
+		uint32_t insn = lfsr;
+		if ((k & 3) == 0) insn = (19u << 26) | (lfsr & 0x03FFF801u) | (((k & 1) ? 528u : 16u) << 1);
+		if ((k & 3) == 1) insn = (31u << 26) | (lfsr & 0x03FFFFFFu);
+		h.top->ext_fq_valid = 1;
+		h.top->ext_fq_pc    = 0x9200u + 4 * (k & 0xFF);
+		h.top->ext_fq_insn  = insn;
+		h.tick();
+	}
+	h.top->ext_fq_valid = 0;
+	for (int i = 0; i < 8; i++) h.tick();
+
+	// 5b. AUTO_SCOREBOARD load-use when ex_valid_q == 0 (ex_slot_free == 1) while haz_d2_ld_stall == 1
+	h.init_gprs();
+	for (int i = 0; i < 4; i++) h.tick();
+	assert(h.top->rf_ex_valid == 0); // ex_valid_q == 0
+
+	h.top->haz_d2_ld_stall = 1;
+	h.top->haz_d2_ld_rd    = 10; // older unrelated load stalled in D2
+	h.top->ext_fq_valid    = 1;
+	h.top->ext_fq_pc       = 0x9100u;
+	h.top->ext_fq_insn     = enc_lwz(20, 4, 0);
+	h.tick();
+	h.top->ext_fq_pc       = 0x9104u;
+	h.top->ext_fq_insn     = enc_add(21, 20, 5);
+	h.tick();
+	h.top->ext_fq_valid    = 0;
+
+	uint64_t lwz_cyc = 0, add_cyc = 0, rel_cyc = 0;
+	for (int c = 0; c < 20; c++) {
+		if (h.top->rf_ex_valid && h.top->rf_ex_pc == 0x9100u && lwz_cyc == 0) {
+			lwz_cyc = h.cyc;
+			// Hold EX behind stalled D2 once lwz has occupied EX
+			h.top->ex_ready = 0;
+		}
+		if (lwz_cyc != 0 && (h.cyc - lwz_cyc) == 3) {
+			// Release D2 stall and EX backpressure together
+			h.top->haz_d2_ld_stall = 0;
+			h.top->ex_ready        = 1;
+			rel_cyc                = h.cyc;
+		}
+		if (h.top->rf_ex_valid && h.top->rf_ex_pc == 0x9104u && add_cyc == 0) {
+			add_cyc = h.cyc;
+		}
+		h.tick();
+	}
+	assert(lwz_cyc != 0 && rel_cyc != 0 && add_cyc != 0);
+	// After release at rel_cyc, lwz still needs 2 cycles (EX->D1->D2) before dependent add issues
+	assert((add_cyc - rel_cyc) >= 2 && (add_cyc - lwz_cyc) >= 5);
+
+	// Also verify when ex_ready stays 1 while d2_load_stall == 1 (lwz steps into empty D1 slot)
+	for (int i = 0; i < 4; i++) h.tick();
+	h.top->haz_d2_ld_stall = 1;
+	h.top->haz_d2_ld_rd    = 10;
+	h.top->ext_fq_valid    = 1;
+	h.top->ext_fq_pc       = 0x9110u;
+	h.top->ext_fq_insn     = enc_lwz(20, 4, 0);
+	h.tick();
+	h.top->ext_fq_pc       = 0x9114u;
+	h.top->ext_fq_insn     = enc_add(21, 20, 5);
+	h.tick();
+	h.top->ext_fq_valid    = 0;
+
+	lwz_cyc = 0; add_cyc = 0;
+	for (int c = 0; c < 16; c++) {
+		if (c == 5) h.top->haz_d2_ld_stall = 0;
+		if (h.top->rf_ex_valid && h.top->rf_ex_pc == 0x9110u && lwz_cyc == 0) lwz_cyc = h.cyc;
+		if (h.top->rf_ex_valid && h.top->rf_ex_pc == 0x9114u && add_cyc == 0) {
+			assert(c > 5); // cannot issue while d2_load_stall holds D1
+			add_cyc = h.cyc;
+		}
+		h.tick();
+	}
+	assert(lwz_cyc != 0 && add_cyc != 0 && (add_cyc - lwz_cyc) >= 3);
+	h.clear_haz();
+	h.top->use_ext_fq = 0;
+
+	// 5c. Mid-fill icbi + exact same-cycle (IC_FILL & mem_ack) snoop_we / icbi coherency races
+	h.map_page(0x00030000u, 0x00301000u, 0x2, 0);
+	h.map_page(0x00032000u, 0x00302000u, 0x2, 0);
+	for (int w = 0; w < 8; w++) {
+		h.write_phys(0x00301000u + 4 * w, enc_addi(3, 0, 100 + w));
+		h.write_phys(0x00301040u + 4 * w, enc_addi(3, 0, 300 + w));
+		h.write_phys(0x00301080u + 4 * w, enc_addi(3, 0, 500 + w));
+		h.write_phys(0x00302080u + 4 * w, enc_addi(3, 0, 700 + w));
+	}
+
+	// (i) Mid-fill icbi race: hold mem_ack during IC_FILL on 0x00301000, issue icbi, return stale 100 on ack
+	h.mem_hold_ack = true;
+	h.top->redir_valid = 1;
+	h.top->redir_pc    = 0x00030000u;
+	h.tick();
+	h.top->redir_valid = 0;
+	while (!h.top->mem_req) h.tick();
+
+	// Modify backing RAM to 200 and issue icbi while IC_FILL is active
+	h.write_phys(0x00301000u, enc_addi(3, 0, 200));
+	h.top->icbi_req  = 1;
+	h.top->icbi_addr = 0x00301000u >> 5;
+	while (!h.top->icbi_ack) h.tick();
+	h.tick();
+	h.top->icbi_req = 0;
+
+	// Complete the in-flight fill manually with STALE pre-icbi data (100)
+	for (int w = 0; w < 8; w++) h.top->mem_rdata[7 - w] = enc_addi(3, 0, 100 + w);
+	h.top->mem_ack = 1;
+	h.tick();
+	h.top->mem_ack = 0;
+	h.mem_hold_ack = false;
+
+	bool got_fresh_200 = false;
+	for (int c = 0; c < 40; c++) {
+		if (h.top->rf_ex_valid && h.top->rf_ex_pc == 0x00030000u) {
+			// Stale pre-icbi 100 must NEVER be pushed to FQ; re-fetch must deliver 200
+			assert(h.top->rf_ex_insn == enc_addi(3, 0, 200));
+			got_fresh_200 = true;
+			break;
+		}
+		h.tick();
+	}
+	assert(got_fresh_200);
+
+	// (ii) Exact same-cycle (IC_FILL & mem_ack) + snoop_we collision on 0x00301040
+	h.mem_hold_ack = true;
+	h.top->redir_valid = 1;
+	h.top->redir_pc    = 0x00030040u;
+	h.tick();
+	h.top->redir_valid = 0;
+	while (!h.top->mem_req) h.tick();
+	h.tick();
+
+	// Modify backing RAM to 400, and assert snoop_we AND stale mem_ack (300) on the EXACT SAME posedge
+	h.write_phys(0x00301040u, enc_addi(3, 0, 400));
+	for (int w = 0; w < 8; w++) h.top->mem_rdata[7 - w] = enc_addi(3, 0, 300 + w);
+	h.top->mem_ack    = 1;
+	h.top->snoop_req  = 1;
+	h.top->snoop_we   = 1;
+	h.top->snoop_addr = 0x00301040u >> 5;
+	h.tick();
+	h.top->mem_ack = 0;
+	while (!h.top->snoop_ack) h.tick();
+	h.tick();
+	h.top->snoop_req = 0;
+	h.top->snoop_we  = 0;
+	h.mem_hold_ack   = false;
+
+	bool got_fresh_400 = false;
+	for (int c = 0; c < 40; c++) {
+		if (h.top->rf_ex_valid && h.top->rf_ex_pc == 0x00030040u) {
+			assert(h.top->rf_ex_insn == enc_addi(3, 0, 400));
+			got_fresh_400 = true;
+			break;
+		}
+		h.tick();
+	}
+	assert(got_fresh_400);
+
+	// (iii) Same-set different-line snoop_we on exact (IC_FILL & mem_ack) cycle:
+	// First cache 0x00302080 (set 0x04), then miss on 0x00301080 (same set 0x04), and snoop 0x00302080 on mem_ack
+	h.top->redir_valid = 1;
+	h.top->redir_pc    = 0x00032080u;
+	h.tick();
+	h.top->redir_valid = 0;
+	bool cached_700 = false;
+	for (int c = 0; c < 30; c++) {
+		if (h.top->rf_ex_valid && h.top->rf_ex_pc == 0x00032080u) {
+			assert(h.top->rf_ex_insn == enc_addi(3, 0, 700));
+			cached_700 = true;
+			break;
+		}
+		h.tick();
+	}
+	assert(cached_700);
+
+	h.mem_hold_ack = true;
+	h.top->redir_valid = 1;
+	h.top->redir_pc    = 0x00030080u;
+	h.tick();
+	h.top->redir_valid = 0;
+	while (!h.top->mem_req) h.tick();
+
+	h.write_phys(0x00302080u, enc_addi(3, 0, 888));
+	for (int w = 0; w < 8; w++) h.top->mem_rdata[7 - w] = enc_addi(3, 0, 500 + w);
+	h.top->mem_ack    = 1;
+	h.top->snoop_req  = 1;
+	h.top->snoop_we   = 1;
+	h.top->snoop_addr = 0x00302080u >> 5;
+	h.tick();
+	h.top->mem_ack = 0;
+	while (!h.top->snoop_ack) h.tick();
+	h.tick();
+	h.top->snoop_req = 0;
+	h.top->snoop_we  = 0;
+	h.mem_hold_ack   = false;
+
+	// Redirect back to 0x00032080: must see invalidated tag -> refill 888 rather than stale 700
+	h.top->redir_valid = 1;
+	h.top->redir_pc    = 0x00032080u;
+	h.tick();
+	h.top->redir_valid = 0;
+	bool got_fresh_888 = false;
+	for (int c = 0; c < 40; c++) {
+		if (h.top->rf_ex_valid && h.top->rf_ex_pc == 0x00032080u) {
+			assert(h.top->rf_ex_insn == enc_addi(3, 0, 888));
+			got_fresh_888 = true;
+			break;
+		}
+		h.tick();
+	}
+	assert(got_fresh_888);
+
+	// 5d. Verify retiring a folded host instruction with was_fold=1 AND br_taken=1 preserves .fold in BTB
+	h.map_page(0x00008000u, 0x00008000u, 0x2, 0);
+	h.write_phys(0x00008000u, enc_addi(3, 3, 1));
+	h.write_phys(0x00008004u, enc_b(0x1C, false)); // b 0x8020
+	h.write_phys(0x00008020u, enc_b(-0x20, false)); // b 0x8000
+
+	h.top->redir_valid = 1;
+	h.top->redir_pc    = 0x00008000u;
+	h.tick();
+	h.top->redir_valid = 0;
+
+	int fold_hits = 0;
+	for (int c = 0; c < 200 && fold_hits < 3; c++) {
+		h.clear_bupd();
+		h.top->redir_valid = 0;
+		if (h.top->rf_ex_valid) {
+			uint32_t pc   = h.top->rf_ex_pc;
+			uint32_t pred = h.top->rf_ex_pred_pc;
+			if (pc == 0x00008000u) {
+				bool was_f = (h.top->rf_ex_fold != 0);
+				uint32_t tgt = was_f ? 0x00008020u : 0x00008004u;
+				if (was_f) {
+					assert(pred == 0x00008020u);
+					fold_hits++;
+				}
+				h.top->bupd_valid      = 1;
+				h.top->bupd_final_ok   = 1;
+				h.top->bupd_first_uop  = 1;
+				h.top->bupd_pc         = pc;
+				h.top->bupd_insn       = h.top->rf_ex_insn;
+				h.top->bupd_orig_br    = 0;
+				h.top->bupd_br_kind    = 0;
+				// Drive br_taken = 1 while was_fold = 1 to verify BTB fold metadata is preserved
+				h.top->bupd_br_taken   = was_f ? 1 : 0;
+				h.top->bupd_was_fold   = was_f ? 1 : 0;
+				h.top->bupd_br_target  = tgt;
+				h.top->bupd_next_pc    = tgt;
+				h.top->bupd_btb_hit    = h.top->rf_ex_btb_hit;
+				h.top->bupd_btb_way    = h.top->rf_ex_btb_way;
+				h.top->bupd_btb_cnt    = h.top->rf_ex_btb_cnt;
+				h.top->bupd_cfok_class = 1;
+			} else if (pc == 0x00008004u || pc == 0x00008020u) {
+				uint32_t tgt  = (pc == 0x00008004u) ? 0x00008020u : 0x00008000u;
+				bool     miss = (pred != tgt);
+				h.top->bupd_valid     = 1;
+				h.top->bupd_final_ok  = 1;
+				h.top->bupd_first_uop = 1;
+				h.top->bupd_pc        = pc;
+				h.top->bupd_insn      = h.top->rf_ex_insn;
+				h.top->bupd_orig_br   = 1;
+				h.top->bupd_br_kind   = 1;
+				h.top->bupd_bo        = 20;
+				h.top->bupd_br_taken  = 1;
+				h.top->bupd_br_target = tgt;
+				h.top->bupd_next_pc   = tgt;
+				h.top->bupd_pc_miss   = miss ? 1 : 0;
+				h.top->bupd_btb_hit   = h.top->rf_ex_btb_hit;
+				h.top->bupd_btb_way   = h.top->rf_ex_btb_way;
+				h.top->bupd_btb_cnt   = h.top->rf_ex_btb_cnt;
+				if (miss) { h.top->redir_valid = 1; h.top->redir_pc = tgt; }
+			}
+		}
+		h.tick();
+	}
+	assert(fold_hits >= 3);
+	std::printf("  PASS: dec.bo, mid-fill & same-cycle icbi/snoop coherency, was_fold+br_taken & d2_stall verified.\n");
+}
+
 int main(int argc, char** argv) {
 	Verilated::commandArgs(argc, argv);
 	FeHarness h;
@@ -1152,6 +1472,7 @@ int main(int argc, char** argv) {
 	test_gpr_fpr_banking_and_hazards(h);
 	test_vipt_l1i_synonyms_and_snoops(h);
 	test_le_branch_fold_itt_and_iabr(h);
+	test_directed_audit_regressions(h);
 
 	std::printf("\nALL PPC604 FRONT-END TESTS PASSED CLEANLY (%llu cycles).\n",
 	            (unsigned long long)h.cyc);

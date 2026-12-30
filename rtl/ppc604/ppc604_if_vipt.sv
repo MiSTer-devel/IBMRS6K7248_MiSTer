@@ -281,19 +281,19 @@ module ppc604_if_vipt
 	logic        if2_mode_604e;
 	logic [11:0] if2_itt_idx;
 	tlb_xlate_t  s2_itlb;
-	(* preserve *) logic [19:0] s2_rpn_w [0:WAYS-1];
-	ic_tag_t     s2_tag_q  [0:WAYS-1];
-	logic [31:0] s2_word_q [0:WAYS-1];
+	ic_tag_t     s2_tag_q     [0:WAYS-1];
+	logic [6:0]  s2_ic_teq_q  [0:WAYS-1];
+	logic [31:0] s2_word_q    [0:WAYS-1];
 	logic [2:0]  s2_plru_q;
-	btb_meta_t   s2_btb_meta0, s2_btb_meta1;
-	logic [29:0] s2_btb_tgt0, s2_btb_tgt1;
-	logic        s2_btb_lru;
+	(* preserve *) btb_meta_t   s2_btb_meta0, s2_btb_meta1;
+	(* preserve *) logic [29:0] s2_btb_tgt0, s2_btb_tgt1;
+	(* preserve *) logic        s2_btb_lru;
 	logic        s2_btb_clash0, s2_btb_clash1;
 	logic [3:0]  s2_btb_teq0, s2_btb_teq1;
 	logic        s2_btb_ep_ok0, s2_btb_ep_ok1;
 	logic        s2_ep_dirty;
-	logic [7:0]  s2_itt_tag;
-	logic [29:0] s2_itt_tgt;
+	(* preserve *) logic [7:0]  s2_itt_tag;
+	(* preserve *) logic [29:0] s2_itt_tgt;
 	logic        s2_itt_clash;
 	logic [1:0]  s2_itt_teq;
 
@@ -392,6 +392,7 @@ module ppc604_if_vipt
 	logic                    fold_prev_crw;
 	logic [2:0]              fold_prev_crf;
 	logic [31:0]             fold_prev_pc;
+	logic [31:0]             fold_prev_pc4;
 	logic                    fold_prev_way;
 
 	logic                    btb_we, btb_we_q;
@@ -409,6 +410,9 @@ module ppc604_if_vipt
 	(* ramstyle = "logic" *) logic [31:0] ras_speculative [0:7];
 	logic [2:0]  ras_cptr, ras_sptr;
 	logic [3:0]  ras_ccount, ras_scount;
+	logic        ras_if2_call_q;
+	logic        ras_if2_ret_q;
+	logic [31:0] ras_if2_ret_pc_q;
 
 	// ITT M10Ks (4096 entries)
 	(* ramstyle = "M10K, no_rw_check" *) logic [7:0]  itt_tag_mem [0:ITT_N-1];
@@ -532,7 +536,7 @@ module ppc604_if_vipt
 		ic_hit_word  = 32'd0;
 		syn_hit_word = 32'd0;
 		for (int w = 0; w < WAYS; w++) begin
-			way_hit[w]     = s2_tag_q[w].valid & (s2_tag_q[w].rpn == s2_rpn_w[w]);
+			way_hit[w]     = &s2_ic_teq_q[w];
 			syn_way_hit[w] = s2_tag_q[w].valid & (s2_tag_q[w].rpn == miss_rpn);
 			if (way_hit[w]) way_hit_sel = w[1:0];
 			ic_hit_word  |= s2_word_q[w] & {32{way_hit[w]}};
@@ -550,12 +554,12 @@ module ppc604_if_vipt
 	// MPC604UM §2.1.2.3 & §4.5.14: IABR[0:29] == EA[0:29] & IABR[BE]==1 & (IABR[TE] == MSR[IR])
 	wire if2_iabr_match = iabr_q[1] & (if2_pc[31:2] == iabr_q[31:2]) & (iabr_q[0] == if2_ir);
 
-	wire if2_unc       = ~ic_enable | s2_itlb.wimg[2];
-	wire if2_fast_hit  = (ic_state == IC_PIPE) & if2_valid & ~redir_valid &
-	                     s2_itlb.valid & ~s2_itlb.fault & ~if2_unc & ic_hit;
-	wire if2_fast_isi  = (ic_state == IC_PIPE) & if2_valid & ~redir_valid & s2_itlb.fault;
-	wire if2_pipe_done = if2_fast_hit | if2_fast_isi;
-	wire if2_stall     = (ic_state == IC_PIPE) & if2_valid & ~if2_pipe_done & ~redir_valid;
+	wire if2_unc                  = ~ic_enable | s2_itlb.wimg[2];
+	(* keep = 1 *) wire if2_mqual = (ic_state == IC_PIPE) & if2_valid & ~redir_valid & ~s2_itlb.fault;
+	(* keep = 1 *) wire if2_hqual = if2_mqual & s2_itlb.valid & ~if2_unc;
+	wire if2_fast_hit             = if2_hqual & (way_hit[0] | way_hit[1] | way_hit[2] | way_hit[3]);
+	wire if2_fast_isi             = (ic_state == IC_PIPE) & if2_valid & ~redir_valid & s2_itlb.fault;
+	wire if2_stall                = if2_mqual & (~if2_hqual | (~way_hit[0] & ~way_hit[1] & ~way_hit[2] & ~way_hit[3]));
 
 	assign if_idle = (ic_state == IC_PIPE) & ~s1_valid & ~if2_valid & ~if2_out_valid_q & (inv_state == INV_IDLE);
 
@@ -589,9 +593,13 @@ module ppc604_if_vipt
 		end
 	end
 
-	wire inv_steal_ok = (ic_state == IC_FILL) || (ic_state == IC_UNC) ||
-	                    (ic_state == IC_ITLB_WAIT) ||
-	                    ((ic_state == IC_PIPE) && ~s1_valid && ~if2_valid);
+	wire inv_req_pend   = (snoop_pend & snoop_we) | icbi_pend;
+	wire [31:5] inv_req_addr = (snoop_pend & snoop_we) ? snoop_addr : icbi_addr;
+	wire fill_inv_match = (ic_state == IC_FILL) & inv_req_pend &
+	                      (inv_req_addr == {miss_rpn, if2_pc[11:5]});
+	wire inv_steal_ok   = ((ic_state == IC_FILL) && ~mem_ack) || (ic_state == IC_UNC) ||
+	                      (ic_state == IC_ITLB_WAIT) ||
+	                      ((ic_state == IC_PIPE) && ~s1_valid && ~if2_valid);
 
 	always_comb begin
 		// Read address selection: 100% registered controls, zero if2_stall / ic_hit feedback
@@ -694,7 +702,7 @@ module ppc604_if_vipt
 	// Local IF2 Output Register before 4-Entry Fetch Queue (CE=1 on data)
 	wire itlb_wait_isi = (ic_state == IC_ITLB_WAIT) & (itlb_wait_cnt == 2'd2) & ~inv_busy &
 	                     ~redir_valid & s2_itlb.fault;
-	wire ans_done      = (ic_state == IC_ANS) & ~redir_valid & ~miss_kill;
+	wire ans_done      = (ic_state == IC_ANS) & ~redir_valid & ~miss_kill & ~fill_snoop_hit;
 	wire is_isi_out    = if2_fast_isi | itlb_wait_isi;
 
 	// Replicated s1 -> s2 M10K output latch enables (FF-to-FF s2_stall, <= 1 LUT on M10K data)
@@ -733,7 +741,13 @@ module ppc604_if_vipt
 				s2_tag_q[w]  <= ic_tag_q[w];
 				s2_word_q[w] <= s1_word_lsb ? ic_odd_q[w] : ic_even_q[w];
 				if (ic_state != IC_SYN_WAIT) begin
-					s2_rpn_w[w] <= itlb_in.rpn;
+					s2_ic_teq_q[w][0] <= ic_tag_q[w].valid & (ic_tag_q[w].rpn[1:0] == itlb_in.rpn[1:0]);
+					s2_ic_teq_q[w][1] <= (ic_tag_q[w].rpn[4:2]   == itlb_in.rpn[4:2]);
+					s2_ic_teq_q[w][2] <= (ic_tag_q[w].rpn[7:5]   == itlb_in.rpn[7:5]);
+					s2_ic_teq_q[w][3] <= (ic_tag_q[w].rpn[10:8]  == itlb_in.rpn[10:8]);
+					s2_ic_teq_q[w][4] <= (ic_tag_q[w].rpn[13:11] == itlb_in.rpn[13:11]);
+					s2_ic_teq_q[w][5] <= (ic_tag_q[w].rpn[16:14] == itlb_in.rpn[16:14]);
+					s2_ic_teq_q[w][6] <= (ic_tag_q[w].rpn[19:17] == itlb_in.rpn[19:17]);
 				end
 			end
 			s2_plru_q <= ic_plru_q;
@@ -816,13 +830,12 @@ module ppc604_if_vipt
 			INV_IDLE: begin
 				if (snoop_pend && ~snoop_we) begin
 					snoop_ack_q <= 1'b1;
-				end else if (((snoop_pend && snoop_we) || icbi_pend) && inv_steal_ok) begin
+				end else if (inv_req_pend && inv_steal_ok) begin
 					inv_is_snoop     <= snoop_pend & snoop_we;
-					inv_paddr        <= (snoop_pend & snoop_we) ? snoop_addr : icbi_addr;
+					inv_paddr        <= inv_req_addr;
 					inv_set1_saved_q <= 1'b0;
 					inv_state        <= INV_WAIT0;
-					if ((ic_state == IC_FILL) && (snoop_pend & snoop_we) &&
-					    (snoop_addr == {miss_rpn, if2_pc[11:5]})) begin
+					if (fill_inv_match) begin
 						fill_snoop_hit <= 1'b1;
 					end
 				end
@@ -899,16 +912,15 @@ module ppc604_if_vipt
 						if2_itt_idx   <= s1_itt_idx;
 					end
 
-					s1_valid <= if1_can_go;
-					if (if1_can_go) begin
-						s1_pc        <= pc_f;
-						s1_le        <= msr_le;
-						s1_ir        <= msr_ir;
-						s1_mode_604e <= mode_604e;
-						s1_itt_idx   <= itt_ridx;
-						s1_btb_ok    <= btb_read_valid;
-						s1_itt_ok    <= itt_read_valid;
-					end
+					// Unconditional s1 payload load keeps inv_busy/if1_can_go off 49 s1 payload FFs
+					s1_valid     <= if1_can_go;
+					s1_pc        <= pc_f;
+					s1_le        <= msr_le;
+					s1_ir        <= msr_ir;
+					s1_mode_604e <= mode_604e;
+					s1_itt_idx   <= itt_ridx;
+					s1_btb_ok    <= btb_read_valid;
+					s1_itt_ok    <= itt_read_valid;
 
 					if (~s1_valid & ~if2_valid & ~if1_can_go &
 					    (ic_inval_all | inval_pend) & (inv_state == INV_IDLE)) begin
@@ -969,7 +981,7 @@ module ppc604_if_vipt
 				if (redir_valid | miss_kill) begin
 					if2_valid <= 1'b0;
 					ic_state  <= IC_PIPE;
-				end else if (syn_ic_hit) begin
+				end else if (syn_ic_hit & ~inv_req_pend) begin
 					// Virtual synonym hit in opposite PA[12] half-set: deliver via IC_ANS without duplicating
 					ans_word_q <= syn_hit_word;
 					ic_state   <= IC_ANS;
@@ -979,7 +991,8 @@ module ppc604_if_vipt
 			end
 
 			IC_FILL: begin
-				if (redir_valid) miss_kill <= 1'b1;
+				if (redir_valid)    miss_kill      <= 1'b1;
+				if (fill_inv_match) fill_snoop_hit <= 1'b1;
 				if (mem_ack) begin
 					ans_word_q <= mem_rdata[255 - 32*if2_munged_word -: 32];
 					if (redir_valid | miss_kill) begin
@@ -1047,7 +1060,7 @@ module ppc604_if_vipt
 		end else if (itlb_wait_isi) begin
 			pc_f <= if2_pc4;
 		end else if ((ic_state == IC_ANS) & ~miss_kill) begin
-			pc_f <= miss_pred_pc_q;
+			pc_f <= fill_snoop_hit ? if2_pc : miss_pred_pc_q;
 		end
 
 		if (reset) begin
@@ -1076,7 +1089,7 @@ module ppc604_if_vipt
 
 	// Registered training packet evaluates BTB update off EX critical path
 	wire upd_is_b      = (upd_q.insn[31:26] == 6'd18) & (upd_q.insn[1:0] == 2'b00);
-	wire upd_fold_cand = upd_is_b & fold_prev_ok & ((fold_prev_pc + 32'd4) == upd_q.pc) &
+	wire upd_fold_cand = upd_is_b & fold_prev_ok & (fold_prev_pc4 == upd_q.pc) &
 	                     (upd_q.pc[11:2] != 10'd0) & ~iabr_be_q;
 	wire upd_fold_lrn  = upd_valid_q & upd_q.final_ok & ~upd_q.is_rfi & upd_fold_cand;
 
@@ -1085,7 +1098,7 @@ module ppc604_if_vipt
 	                     ~upd_q.br_lk & upd_q.bo[2] & ~upd_q.was_cf & ~upd_q.was_fold;
 	wire upd_cf_dep    = ~upd_q.bo[4] & fold_prev_crw & (fold_prev_crf == upd_q.bi[4:2]);
 	wire upd_cf_cand   = upd_cf_br & ~upd_cf_dep & fold_prev_ok & fold_prev_cfok &
-	                     ((fold_prev_pc + 32'd4) == upd_q.pc) & (upd_q.pc[11:2] != 10'd0) & ~iabr_be_q;
+	                     (fold_prev_pc4 == upd_q.pc) & (upd_q.pc[11:2] != 10'd0) & ~iabr_be_q;
 	wire upd_cf_lrn    = upd_valid_q & upd_q.final_ok & upd_cf_cand;
 
 	wire [1:0] upd_cf_cnt = upd_q.br_taken ?
@@ -1119,7 +1132,7 @@ module ppc604_if_vipt
 				btb_wtgt = upd_cf_lrn;
 				btb_wcnt = upd_cf_cnt;
 			end else if (upd_q.final_ok & ~upd_q.is_rfi) begin
-				if (upd_q.br_taken) begin
+				if (upd_q.br_taken & ~upd_q.was_fold) begin
 					btb_we   = 1'b1;
 					btb_wtgt = 1'b1;
 					btb_wcnt = upd_cf_cnt;
@@ -1198,6 +1211,7 @@ module ppc604_if_vipt
 			fold_prev_crw  <= upd_q.cr_wr;
 			fold_prev_crf  <= upd_q.cr_fld;
 			fold_prev_pc   <= upd_q.pc;
+			fold_prev_pc4  <= upd_q.pc + 32'd4;
 			fold_prev_way  <= upd_q.btb_way;
 		end
 		if (br_upd.fault_kill | epoch_inc) fold_prev_ok <= 1'b0;
@@ -1276,8 +1290,15 @@ module ppc604_if_vipt
 		end
 	end
 
-	// RAS state update (speculative stack read/updated in IF2; 1 full cycle after redir_valid)
+	// RAS state update: speculative IF2 push/pop is pipelined 1 cycle (while s1 & IF2 are
+	// squashed/empty on taken jump or IC_ANS), severing way_hit from 256 ras_speculative FFs.
 	always_ff @(posedge clk) begin
+		ras_if2_call_q   <= ~reset & ~redir_valid &
+		                    ((if2_fast_hit & btb_taken & btb_is_call) | (ans_done & miss_ras_call_q));
+		ras_if2_ret_q    <= ~reset & ~redir_valid &
+		                    ((if2_fast_hit & btb_taken & pred_ras)    | (ans_done & miss_ras_ret_q));
+		ras_if2_ret_pc_q <= if2_pc4;
+
 		if (ras_push) begin
 			ras_committed[ras_cptr] <= br_upd.pc + 32'd4;
 		end
@@ -1291,31 +1312,22 @@ module ppc604_if_vipt
 			end
 			ras_sptr   <= ras_cptr_next;
 			ras_scount <= ras_ccount_next;
-		end else if (if2_fast_hit & btb_taken) begin
-			if (btb_is_call) begin
-				ras_speculative[ras_sptr] <= if2_pc4;
-				ras_sptr <= ras_sptr + 3'd1;
-				if (ras_scount != 4'd8) ras_scount <= ras_scount + 4'd1;
-			end else if (pred_ras) begin
-				ras_sptr   <= ras_sptr - 3'd1;
-				ras_scount <= ras_scount - 4'd1;
-			end
-		end else if (ans_done) begin
-			if (miss_ras_call_q) begin
-				ras_speculative[ras_sptr] <= if2_pc4;
-				ras_sptr <= ras_sptr + 3'd1;
-				if (ras_scount != 4'd8) ras_scount <= ras_scount + 4'd1;
-			end else if (miss_ras_ret_q) begin
-				ras_sptr   <= ras_sptr - 3'd1;
-				ras_scount <= ras_scount - 4'd1;
-			end
+		end else if (ras_if2_call_q) begin
+			ras_speculative[ras_sptr] <= ras_if2_ret_pc_q;
+			ras_sptr <= ras_sptr + 3'd1;
+			if (ras_scount != 4'd8) ras_scount <= ras_scount + 4'd1;
+		end else if (ras_if2_ret_q) begin
+			ras_sptr   <= ras_sptr - 3'd1;
+			ras_scount <= ras_scount - 4'd1;
 		end
 
 		if (reset) begin
-			ras_cptr   <= 3'd0;
-			ras_sptr   <= 3'd0;
-			ras_ccount <= 4'd0;
-			ras_scount <= 4'd0;
+			ras_cptr       <= 3'd0;
+			ras_sptr       <= 3'd0;
+			ras_ccount     <= 4'd0;
+			ras_scount     <= 4'd0;
+			ras_if2_call_q <= 1'b0;
+			ras_if2_ret_q  <= 1'b0;
 		end
 	end
 
