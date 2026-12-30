@@ -145,7 +145,8 @@ main:
 	check_eq 0x1102, r4, 0x22220041
 	lwz	r4, 0(r13)
 	check_eq 0x1103, r4, 0x33330042
-	# Re-access all three after set-0 contention
+	# Re-access all three after initial fill, then verify 2-way MRU retention
+	# by clearing PTE1 and PTE2 in RAM (no tlbie) and confirming zero DSI.
 	lwz	r4, 0(r11)
 	check_eq 0x1104, r4, 0x11110040
 	lwz	r4, 0(r12)
@@ -155,6 +156,29 @@ main:
 	li32	r3, MSR_ME | MSR_IP
 	mtmsr	r3
 	isync
+	bl	clr_exc
+	li32	r10, EXC_VEC
+	li	r3, 4
+	stw	r3, 24(r10)			# EXC_ADV = 4 if a 1-way TLB faults
+	li	r3, 0
+	li32	r10, HTAB_BASE + (0x140 << 6)
+	stw	r3, 0(r10)
+	li32	r10, HTAB_BASE + (0x180 << 6)
+	stw	r3, 0(r10)
+	sync
+	li32	r3, MSR_ME | MSR_IP | MSR_DR
+	mtmsr	r3
+	isync
+	lwz	r4, 0(r12)
+	check_eq 0x1107, r4, 0x22220041
+	lwz	r4, 0(r13)
+	check_eq 0x1108, r4, 0x33330042
+	li32	r3, MSR_ME | MSR_IP
+	mtmsr	r3
+	isync
+	li32	r10, EXC_VEC
+	lwz	r4, 20(r10)
+	check_eq 0x1109, r4, 0
 
 	# ------------------------------------------------------------------
 	# 0x12: 32 KB 604e 4-KB virtual synonym test (VA1[12]=0, VA2[12]=1 -> same PA)
@@ -205,6 +229,10 @@ main:
 	li32	r3, MSR_ME | MSR_IP
 	mtmsr	r3
 	isync
+	# Confirm flushed physical line holds 0xCAFE1234 in real mode
+	li32	r10, 0x00020000
+	lwz	r4, 0(r10)
+	check_eq 0x1203, r4, 0xCAFE1234
 
 	# ------------------------------------------------------------------
 	# 0x13: IABR (0x1300) instruction address breakpoint
@@ -237,8 +265,8 @@ iabr_pc:
 	li	r3, 4
 	stw	r3, 24(r10)			# EXC_ADV = 4
 	li32	r11, SCRATCH + 0x400
-	# Write watchpoint (BT=1, DW=1, DR=0)
-	ori	r3, r11, 0x0006
+	# Write watchpoint in real mode (BT=0 matches MSR[DR]=0, DW=1, DR=0)
+	ori	r3, r11, 0x0002
 	mtspr	SPR_DABR, r3
 	isync
 	li32	r5, 0x11223344
@@ -253,11 +281,11 @@ iabr_pc:
 	lwz	r4, 16(r10)			# DSISR[9] = 0x00400000
 	andis.	r4, r4, 0x0040
 	check_eq 0x1403, r4, 0x00400000
-	# Read watchpoint (BT=1, DW=0, DR=1)
+	# Read watchpoint in real mode (BT=0, DW=0, DR=1)
 	bl	clr_exc
 	li	r3, 4
 	stw	r3, 24(r10)
-	ori	r3, r11, 0x0005
+	ori	r3, r11, 0x0001
 	mtspr	SPR_DABR, r3
 	isync
 	lwz	r5, 0(r11)
@@ -277,28 +305,41 @@ iabr_pc:
 	li32	r10, EXC_VEC
 	li32	r3, MSR_SE
 	stw	r3, 28(r10)			# clear SE in SRR1 on return
+	# Enter MSR[SE] via rfi (exempt from tracing; isync is not)
+	li32	r3, ROM_BASE + (se_target - _start)
+	mtsrr0	r3
 	li32	r3, MSR_ME | MSR_IP | MSR_SE
-	mtmsr	r3
-	isync
+	mtsrr1	r3
+	rfi
+se_target:
 	nop					# SE fires after this instruction
+se_after:
 	lwz	r4, 0(r10)
 	check_eq 0x1501, r4, 0x0D00
 	lwz	r4, 20(r10)
 	check_eq 0x1502, r4, 1
+	lwz	r4, 4(r10)
+	check_eq 0x1503, r4, ROM_BASE + (se_after - _start)
 	# Branch trace: MSR[BE]
 	bl	clr_exc
 	li32	r3, MSR_BE
 	stw	r3, 28(r10)
+	li32	r3, ROM_BASE + (be_target - _start)
+	mtsrr0	r3
 	li32	r3, MSR_ME | MSR_IP | MSR_BE
-	mtmsr	r3
-	isync
+	mtsrr1	r3
+	rfi
+be_target:
 	nop
 	nop
-	b	1f				# BE fires after this branch
-1:	lwz	r4, 0(r10)
-	check_eq 0x1503, r4, 0x0D00
+	b	be_landed			# BE fires after this branch
+be_landed:
+	lwz	r4, 0(r10)
+	check_eq 0x1504, r4, 0x0D00
 	lwz	r4, 20(r10)
-	check_eq 0x1504, r4, 1
+	check_eq 0x1505, r4, 1
+	lwz	r4, 4(r10)
+	check_eq 0x1506, r4, ROM_BASE + (be_landed - _start)
 
 	# ------------------------------------------------------------------
 	# 0x16: MMCR0 + PMC1/PMC2 counting & 0x0F00 overflow interrupt
@@ -331,6 +372,9 @@ iabr_pc:
 	cmplwi	r4, 0
 	beq	fail_sub
 	# Overflow interrupt: preload PMC1 = 0x7FFFFFF0, PMXE=1, PMC1CE=1, MSR[EE]=1
+	li32	r10, EXC_VEC
+	li32	r3, MSR_EE
+	stw	r3, 28(r10)			# clear EE in SRR1 to prevent re-entry
 	li32	r3, 0x7FFFFFF0
 	mtspr	SPR_PMC1, r3
 	li32	r3, 0x04008040			# PMXE | PMC1CE | PMC1SELECT=1 (cycles)
@@ -348,6 +392,8 @@ iabr_pc:
 	isync
 	lwz	r4, 0(r10)
 	check_eq 0x1603, r4, 0x0F00
+	lwz	r4, 20(r10)
+	check_eq 0x1604, r4, 1
 
 	# ------------------------------------------------------------------
 	# 0x17: 604e extended SPRs (HID1, MMCR1, PMC3, PMC4)

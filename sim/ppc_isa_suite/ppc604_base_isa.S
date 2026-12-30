@@ -305,8 +305,6 @@ inc_lr:
 	# ------------------------------------------------------------------
 fpu_tests:
 	post	0x07
-	li	r3, 0
-	mtfsf	0xFF, f0			# zero FPSCR via f0? load 0 first
 	li32	r10, SCRATCH + 0x100
 	# Store IEEE doubles: 1.5, 2.5, 4.0, 0.5, 1.0e-310 (subnormal)
 	li32	r3, 0x3FF80000			# 1.5
@@ -589,7 +587,7 @@ fpu_tests:
 	ori	r3, r3, 0x8800			# ICE, ICFI
 	mtspr	SPR_HID0, r3
 	isync
-	rlwinm	r3, r3, 0, 22, 20		# clear ICFI
+	rlwinm	r3, r3, 0, 21, 19		# clear ICFI (bit 20)
 	mtspr	SPR_HID0, r3
 	isync
 	li32	r3, 0x00012000
