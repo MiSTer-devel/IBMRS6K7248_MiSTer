@@ -1,6 +1,6 @@
 # IBM RS/6000 43P 7248 for MiSTer
 
-This fork upgrades the IBM RS/6000 43P Model 7248 ("Carolina") MiSTer core with an 8-stage pipelined PowerPC 604/604e processor, a 60 MHz decoupled system bus with live OSD clock switching, an on-chip 128 KB write-back snooping L2 cache, and up to 192 MB of system RAM backed directly by HPS DDR3 with no external SDRAM module required.
+MiSTer FPGA implementation of the IBM RS/6000 43P Model 7248 ("Carolina"), featuring an 8-stage pipelined PowerPC 604/604e processor, a 60 MHz decoupled system bus with live OSD clock switching, an on-chip 128 KB write-back snooping L2 cache, and up to 192 MB of system RAM backed directly by HPS DDR3 with no external SDRAM module required.
 
 The core boots the original 7248 firmware and also presents as the related IBM Power Series 850 (IDE hard disk and ATAPI CD-ROM). AIX 4.3.3, AIX 5.1, Windows NT 4.0 PowerPC, OS/2 Warp PowerPC Edition, and Solaris 2.5.1 PowerPC are supported (Solaris requires Sun's IBM OpenFirmware boot diskette).
 
@@ -52,4 +52,4 @@ All Setup, Hold, Recovery, Removal, and Minimum Pulse Width checks pass with 0.0
 
 ## Attribution and License
 
-Built on upstream `MiSTer-devel/IBMRS6K7248_MiSTer` and the `JTOPL` FM synthesizer by Jose Tejada (jotego). Because `JTOPL` is licensed under GPL-3.0, the combined core is distributed under GPL-3.0-or-later. See `LICENSE` and `docs/UPSTREAM_README.md` for full upstream setup instructions and OS installation notes.
+Original RS/6000 7248 MiSTer core by Dani Sarfati, with FM audio using the `JTOPL` synthesizer by Jose Tejada (jotego). Because `JTOPL` is licensed under GPL-3.0, the combined core is distributed under GPL-3.0-or-later. See `LICENSE` and `docs/UPSTREAM_README.md` for full setup instructions and OS installation notes.
