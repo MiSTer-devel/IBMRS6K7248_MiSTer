@@ -1009,6 +1009,189 @@ public:
 		}
 		return true;
 	}
+
+	// =========================================================================
+	// Suite 7: BTB cf Target-Grafting, Uncached-Fold & Fold-Wrap Regression
+	// Exercises:
+	//   (1) Same-set BTB eviction during in-flight not-taken cf (was_cf=1,
+	//       BR_IMM) in LE=1+W=1 (604) and BE=0+W=0 (604e): verifies btb_target
+	//       is atomically restored with btb_meta and never grafted from an
+	//       intervening branch.
+	//   (2) Self-modifying code under HID0[ICE]=0 without icbi/isync (verifies
+	//       uncached fetches never execute stale fold/cf entries).
+	//   (3) 18 back-to-back isync/icbi epoch increments forcing fold_wrap +
+	//       btb_sweep mid-execution without corrupting folded targets.
+	// =========================================================================
+	bool run_btb_cf_graft_test() {
+		std::printf("\n=== [BTB_CF_GRAFT] BTB cf Target-Grafting, Uncached Fold & Epoch-Wrap Regression ===\n");
+
+		auto op_addi  = [](uint32_t d, uint32_t a, int16_t imm)  { return (14u << 26) | (d << 21) | (a << 16) | (uint32_t(imm) & 0xFFFFu); };
+		auto op_addis = [](uint32_t d, uint32_t a, int16_t imm)  { return (15u << 26) | (d << 21) | (a << 16) | (uint32_t(imm) & 0xFFFFu); };
+		auto op_ori   = [](uint32_t a, uint32_t s, uint16_t imm) { return (24u << 26) | (s << 21) | (a << 16) | imm; };
+		auto op_cmpi  = [](uint32_t bf, uint32_t a, int16_t imm) { return (11u << 26) | (bf << 23) | (a << 16) | (uint32_t(imm) & 0xFFFFu); };
+		auto op_stw   = [](uint32_t s, uint32_t a, int16_t d)    { return (36u << 26) | (s << 21) | (a << 16) | (uint32_t(d) & 0xFFFFu); };
+		auto op_mtspr = [](uint32_t spr, uint32_t s) {
+			uint32_t sp = ((spr & 0x1Fu) << 5) | ((spr >> 5) & 0x1Fu);
+			return (31u << 26) | (s << 21) | (sp << 11) | (467u << 1);
+		};
+		auto op_icbi  = [](uint32_t a, uint32_t b) { return (31u << 26) | (a << 16) | (b << 11) | (982u << 1); };
+		auto op_isync = []() { return (19u << 26) | (150u << 1); };
+		auto op_sync  = []() { return (31u << 26) | (598u << 1); };
+		auto op_rfi   = []() { return (19u << 26) | (50u << 1); };
+		auto op_blr   = []() { return (19u << 26) | (20u << 21) | (16u << 1); };
+		auto op_b     = [](int32_t rel, bool lk = false) { return (18u << 26) | (uint32_t(rel) & 0x03FFFFFCu) | (lk ? 1u : 0u); };
+		auto op_bc    = [](uint32_t bo, uint32_t bi, int16_t rel) { return (16u << 26) | (bo << 21) | (bi << 16) | (uint32_t(rel) & 0xFFFCu); };
+
+		for (int pass = 0; pass < 2; pass++) {
+			const bool le_mode = (pass == 0);
+			const bool m604e   = (pass == 1);
+			clear_ram();
+			std::fill(rom.begin(), rom.end(), 0xFF);
+
+			auto emit_rom = [&](uint32_t &off, uint32_t insn) {
+				put_rom_word(off, insn);
+				off += 4;
+			};
+			auto emit_code = [&](uint32_t va, uint32_t insn) {
+				wr_ram32(le_mode ? (va ^ 4u) : va, insn);
+			};
+
+			// Boot stub at 0xFFF00100: setup BAT0 (W=1 in LE pass, W=0 in BE pass), enable L1I/L1D, rfi -> 0x3F00
+			uint32_t o = 0x100;
+			emit_rom(o, op_ori(4, 0, 0x1FFF)); // BAT0U: 256MB at 0x00000000, Vs=1, Vp=1
+			emit_rom(o, op_ori(5, 0, le_mode ? 0x0052 : 0x0012)); // BAT0L: W=1/0, I=0, M=1, PP=2
+			emit_rom(o, op_mtspr(528, 4)); emit_rom(o, op_mtspr(529, 5));
+			emit_rom(o, op_mtspr(536, 4)); emit_rom(o, op_mtspr(537, 5));
+			emit_rom(o, op_ori(6, 0, 0xCC00)); // HID0: ICE|DCE|ICFI|DCFI
+			emit_rom(o, op_mtspr(1008, 6));
+			emit_rom(o, op_sync());
+			emit_rom(o, op_isync());
+			emit_rom(o, op_ori(16, 0, 0x3F00));
+			emit_rom(o, op_ori(17, 0, le_mode ? 0x3031 : 0x3030)); // FP|ME|IR|DR|(LE)
+			emit_rom(o, op_mtspr(26, 16));
+			emit_rom(o, op_mtspr(27, 17));
+			emit_rom(o, op_rfi());
+
+			// Warmup loop past 1024-cycle cold BTB sweep
+			emit_code(0x3F00, op_addi(15, 0, 220));
+			emit_code(0x3F04, op_addi(15, 15, -1));
+			emit_code(0x3F08, op_cmpi(0, 15, 0));
+			emit_code(0x3F0C, op_bc(4, 2, -8));
+			emit_code(0x3F10, op_b(0x4000 - 0x3F10));
+
+			// (1) Direct BTB cf target-grafting test:
+			// btb_index(0x4104) = 0x041 ^ 0x004 = 0x045 (A: addi r10,r10,1; beq 0x4120)
+			// btb_index(0x5100) = 0x040 ^ 0x005 = 0x045 (C: fills way 1 -> sets LRU=way 0)
+			// btb_index(0x610C) = 0x043 ^ 0x006 = 0x045 (B: b +4 -> evicts way 0 target=0x6110 while A is in flight!)
+			// btb_index(0x6110) = 0x044 ^ 0x006 = 0x042 (trampoline -> predicted jump straight to A=0x4104!)
+			emit_code(0x4000, op_addi(10, 0, 0));
+			emit_code(0x4004, op_addi(11, 0, 0));
+			emit_code(0x4008, op_addi(12, 0, 0));
+			// Step 1: warm 0x6110 -> 0x4104 (r3=0 -> beq taken -> learns cf at 0x4104 in way 0, target=0x4120)
+			emit_code(0x400C, op_addi(3, 0, 0));
+			emit_code(0x4010, op_cmpi(0, 3, 0));
+			emit_code(0x4014, op_b(0x6110 - 0x4014, true));
+			// Step 2: C (0x5100) fills way 1 of set 0x045 -> LRU = way 0
+			emit_code(0x4018, op_b(0x5100 - 0x4018, true));
+			// Step 3: r3=1 (not taken!), call B (0x610C) -> 0x6110 -> 0x4104 (in-flight eviction of way 0!)
+			emit_code(0x401C, op_addi(3, 0, 1));
+			emit_code(0x4020, op_cmpi(0, 3, 0));
+			emit_code(0x4024, op_b(0x610C - 0x4024, true));
+			// Step 4: r3=0 (taken!), call 0x4104 -> MUST jump to 0x4120 (r11++), NEVER grafted 0x6110!
+			emit_code(0x4028, op_addi(3, 0, 0));
+			emit_code(0x402C, op_cmpi(0, 3, 0));
+			emit_code(0x4030, op_b(0x4104 - 0x4030, true));
+
+			// (2) Uncached HID0[ICE]=0 SMC without icbi/isync:
+			// First warm 0x4200 (addi r12, r12, 1; b 0x4210) while ICE=1 -> learns fold at 0x4200!
+			emit_code(0x4034, op_b(0x4200 - 0x4034, true));
+			// Disable L1I (ICE=0, DCE=1) so fetches become uncached; overwrite 0x4204 (b 0x4210 -> addi r12, r12, 10)
+			// WITHOUT icbi or isync, then call 0x4200: must execute 0x4204 (+10), NOT stale folded b 0x4210!
+			emit_code(0x4038, op_ori(6, 0, 0x4000)); // HID0 = DCE only (ICE=0!)
+			emit_code(0x403C, op_mtspr(1008, 6));
+			emit_code(0x4040, op_sync());
+			emit_code(0x4044, op_isync());
+			// Also warm 0x4200 once while ICE=0, then overwrite 0x4204 without any icbi/isync!
+			emit_code(0x4048, op_b(0x4200 - 0x4048, true));
+			emit_code(0x404C, op_ori(7, 0, 0x4204));
+			emit_code(0x4050, op_addis(8, 0, int16_t(op_addi(12, 12, 10) >> 16)));
+			emit_code(0x4054, op_ori(8, 8, uint16_t(op_addi(12, 12, 10) & 0xFFFFu)));
+			emit_code(0x4058, op_stw(8, 7, 0));
+			emit_code(0x405C, op_sync());
+			emit_code(0x4060, op_b(0x4200 - 0x4060, true));
+
+			// (3) Re-enable ICE=1 and run 18 back-to-back icbi + isync epoch steps (triggers fold_wrap + btb_sweep!)
+			emit_code(0x4064, op_ori(6, 0, 0xCC00));
+			emit_code(0x4068, op_mtspr(1008, 6));
+			emit_code(0x406C, op_sync());
+			emit_code(0x4070, op_isync());
+			emit_code(0x4074, op_addi(14, 0, 18));
+			emit_code(0x4078, op_icbi(0, 7));
+			emit_code(0x407C, op_isync());
+			emit_code(0x4080, op_addi(14, 14, -1));
+			emit_code(0x4084, op_cmpi(0, 14, 0));
+			emit_code(0x4088, op_bc(4, 2, -16)); // bne 0x4078
+
+			// Call 0x4104 one more time (r3=0 -> r11++) and store results at 0x500..0x50C
+			emit_code(0x408C, op_b(0x4104 - 0x408C, true));
+			emit_code(0x4090, op_stw(10, 0, 0x500)); // r10 == 4
+			emit_code(0x4094, op_stw(11, 0, 0x504)); // r11 == 3
+			emit_code(0x4098, op_stw(12, 0, 0x508)); // r12 == 1 + 1 + 1 + 10 = 13
+			emit_code(0x409C, op_addis(9, 0, 0x55AA));
+			emit_code(0x40A0, op_ori(9, 9, 0xF00D));
+			emit_code(0x40A4, op_stw(9, 0, 0x50C));
+			emit_code(0x40A8, op_sync());
+			emit_code(0x40AC, op_b(0));
+
+			// Subroutines
+			emit_code(0x4104, op_addi(10, 10, 1));
+			emit_code(0x4108, op_bc(12, 2, 0x4120 - 0x4108)); // beq 0x4120
+			emit_code(0x410C, op_blr());
+			emit_code(0x4120, op_addi(11, 11, 1));
+			emit_code(0x4124, op_blr());
+			emit_code(0x4200, op_addi(12, 12, 1));
+			emit_code(0x4204, op_b(0x4210 - 0x4204));
+			emit_code(0x4208, op_blr());
+			emit_code(0x4210, op_blr());
+			emit_code(0x5100, op_b(0x5110 - 0x5100));
+			emit_code(0x5110, op_blr());
+			emit_code(0x610C, op_b(4));
+			emit_code(0x6110, op_b(0x4104 - 0x6110));
+
+			lat_min        = 1;
+			lat_max        = 2;
+			snoop_rate     = 0;
+			snoop_allow_we = false;
+			reset_cpu(m604e, 0x4);
+
+			auto rd_res = [&](uint32_t va) { return rd_ram32(le_mode ? (va ^ 4u) : va); };
+			bool done = false;
+			for (int i = 0; i < 20000; i++) {
+				tick();
+				if ((i % 100) == 99) {
+					if (!issue_directed_snoop(0x500, false)) {
+						std::fprintf(stderr, "FAIL: BTB_CF_GRAFT pass %d snoop timeout\n", pass);
+						return false;
+					}
+					if (rd_res(0x50C) == 0x55AAF00Du) { done = true; break; }
+				}
+			}
+			if (!done) {
+				std::fprintf(stderr, "FAIL: BTB_CF_GRAFT pass %d (%s) timed out (graft loop or hang! r10=%u r11=%u r12=%u)\n",
+				             pass, le_mode ? "LE1/604" : "BE0/604e", rd_res(0x500), rd_res(0x504), rd_res(0x508));
+				return false;
+			}
+			uint32_t r10 = rd_res(0x500), r11 = rd_res(0x504), r12 = rd_res(0x508);
+			if (r10 != 4u || r11 != 3u || r12 != 13u) {
+				std::fprintf(stderr, "FAIL: BTB_CF_GRAFT pass %d (%s) mismatch: r10=%u(exp 4) r11=%u(exp 3) r12=%u(exp 13)\n",
+				             pass, le_mode ? "LE1/604" : "BE0/604e", r10, r11, r12);
+				return false;
+			}
+			std::printf("  [PASS] pass %d (%s): cf-graft clean (r10=%u r11=%u), ICE=0 SMC clean (r12=%u), 18x epoch-wrap clean\n",
+			            pass, le_mode ? "LE1/604" : "BE0/604e", r10, r11, r12);
+		}
+		return true;
+	}
 };
 
 } // namespace
@@ -1042,11 +1225,13 @@ int main(int argc, char **argv) {
 	all_ok &= h.run_directed_hook_tests();
 	// 6. 32 KB 604e L1I-miss -> L1D clean-push snoop & concurrent DMA torture
 	all_ok &= h.run_604e_id_coherency_test();
+	// 7. BTB cf target-grafting, uncached-fold & epoch-wrap regression
+	all_ok &= h.run_btb_cf_graft_test();
 
 	if (!all_ok) {
 		std::fprintf(stderr, "\n=== PPC604_CORE VERIFICATION: FAILED ===\n");
 		return 1;
 	}
-	std::printf("\n=== PPC604_CORE VERIFICATION: ALL 6 SUITES PASSED ===\n");
+	std::printf("\n=== PPC604_CORE VERIFICATION: ALL 7 SUITES PASSED ===\n");
 	return 0;
 }
