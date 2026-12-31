@@ -153,6 +153,7 @@ typedef struct packed {
 	logic        is_div;
 	logic        is_fpu;
 	logic        is_fsys;
+	logic        is_fast_unit; // ~is_mem & ~is_div & ~is_fpu & ~is_fsys (1-LUT is_ex_ready; severs FPU/DIV from IS/ID!)
 	logic        is_sys_raw;   // (~isi_fault & ~illegal & unit==SYS/NONE)
 	logic        is_mem;
 	logic        is_mem_rd;
@@ -375,9 +376,13 @@ logic [63:0] rf_hold_fa, rf_hold_fb, rf_hold_fc;
 // EX / D1A / D1B / D2 / WB pipeline stage valid FFs (reset) & payload FFs (reset-free, flush-free!)
 logic        ex_v, d1_v, d1b_v, d2_v, wb_v;
 ex_op_t      ex_q;
+localparam int PIPE_W = $bits(pipe_op_t);
 (* preserve *) logic [31:0] ex_alu_a_q, ex_alu_b_q;
 (* preserve *) logic        ex_alu_sh_reg_q;
 pipe_op_t    d1_q, d1b_q, d2_q, wb_q;
+logic [PIPE_W-1:0] d1b_vec_q, d2_vec_q;
+assign d1b_q = d1b_vec_q;
+assign d2_q  = d2_vec_q;
 // WB-only D2->WB latched fault/control FFs (not carried in D1A/D1B/D2!)
 logic        wb_store_alloc_q, wb_mem_exc_q, wb_mem_exc_align_q;
 logic [31:0] wb_mem_dar_q, wb_mem_dsisr_q;
@@ -1095,8 +1100,10 @@ wire [63:0] is_fop_c   = d1_fhit_c ? d1_q.rd_val : d1b_fhit_c ? d1b_q.rd_val : d
 
 // ---- Special-Register Forwarding (Nibble-first 4-bit CR bypass + XER[CA/SO], LR, CTR) ----
 // Selecting the single target CR field before stage bypass cuts 2 LUT levels AND ~80 ALMs!
-wire [2:0] is_br_fld   = is_br_bi[4:2];
-wire [1:0] is_br_bit   = 2'd3 - is_br_bi[1:0];
+// When is_pre_exc==1 the branch is killed in EX, so sever is_pre_exc from CR bit lookup!
+wire [4:0] is_cr_bi_fast = (is_pkt.cf & ~msr_trace) ? is_pkt.cf_bi : is_dec.bi;
+wire [2:0] is_br_fld     = is_cr_bi_fast[4:2];
+wire [1:0] is_br_bit     = 2'd3 - is_cr_bi_fast[1:0];
 wire       is_cr_d1_h  = d1_v  & d1_q.cr_we  & (d1_q.cr_fld  == is_br_fld);
 wire       is_cr_d1b_h = d1b_v & d1b_q.cr_we & (d1b_q.cr_fld == is_br_fld);
 wire       is_cr_d2_h  = d2_v  & d2_q.cr_we  & (d2_q.cr_fld  == is_br_fld);
@@ -1206,6 +1213,7 @@ always_comb begin
 	is_to_ex_pkt.is_div        = ~is_pre_exc & is_is_div;
 	is_to_ex_pkt.is_fpu        = ~is_pre_exc & is_is_fpu;
 	is_to_ex_pkt.is_fsys       = ~is_pre_exc & is_is_fsys;
+	is_to_ex_pkt.is_fast_unit  = is_pre_exc | ~(is_is_mem | is_is_div | is_is_fpu | is_is_fsys);
 	is_to_ex_pkt.is_sys_raw    = ~is_pkt.isi_fault & ~is_pkt.illegal & is_is_sys;
 	is_to_ex_pkt.is_mem        = ~is_pre_exc & is_is_mem;
 	is_to_ex_pkt.is_mem_rd     = ~is_pre_exc & is_dec.mem_rd;
@@ -1519,7 +1527,7 @@ wire wb_stall_fast    = wb_stall_fast_q;
 assign lfs_valid_i = wb_lfs_fpu_q & wb_lfs_is_den & (lfs_st == 2'd0) & ~flush_ex_q;
 assign lfs_word_i  = wb_q.rd_val[31:0];
 
-// D2 / D1B / D1A / EX / IS advance controls (pure-FF d1_fast_free severs u_dcache D2->EX loop!)
+// D2 / D1B / D1A / EX / IS advance controls (8-bank replicated 1-LUT D1B/D2 ENAs -> <=53 FFs per LUT!)
 wire d2_wb_blk        = d2_v & wb_stall_fast;
 wire d2_mem_wait      = d2_is_mem_v_q & ~dc_d2_resp_valid;
 wire d2_slot_ready    = ~(d2_wb_blk | d2_mem_wait);
@@ -1527,6 +1535,15 @@ wire d2_advance       = d2_v & d2_slot_ready & ~flush_pipe_q;
 wire d1b_slot_ready   = ~d1b_v | d2_slot_ready;
 wire d1_slot_ready    = ~d1_v  | d1b_slot_ready;
 wire d1_advance       = d1_v & d1b_slot_ready & ~flush_pipe_q;
+
+(* keep = 1 *) logic [7:0] d2_en_b;
+(* keep = 1 *) logic [7:0] d1b_en_b;
+always_comb begin
+	for (int b = 0; b < 8; b++) begin
+		d2_en_b[b]  = ~((d2_v & wb_stall_fast_q) | (d2_is_mem_v_q & ~dc_d2_resp_valid));
+		d1b_en_b[b] = ~d1b_v | ~((d2_v & wb_stall_fast_q) | (d2_is_mem_v_q & ~dc_d2_resp_valid));
+	end
+end
 
 // Flat parallel multi-cycle unit busy check (ex_q.pre_exc already clears is_mul/div/fpu/fsys in IS!)
 wire ex_unit_busy     = (ex_q.is_mul  & (mul_st != 2'd2)) |
@@ -1541,10 +1558,11 @@ wire ex_mem_leave     = ex_v &  ex_q.is_mem & dc_ex_ready  & d1_fast_free & ~flu
 wire ex_non_mem_leave = ex_v & ~ex_q.is_mem & ex_unit_done & d1_fast_free & ~flush_pipe_q;
 wire ex_can_leave     = ex_mem_leave | ex_non_mem_leave;
 
-// Pure-FF IS->EX admission: completely severs u_dcache (dc_ex_ready/dc_d2_resp_valid) from IS/is_pkt/ex_q payload!
-// Single 6-input LUT6 combines is_v, is_ctl_ok, and is_blk0..3 (3 LUT levels total from is_*_need_q to u_id_rf!).
-wire is_ex_ready      = ~ex_v | ex_non_mem_leave;
-wire is_ctl_ok        = is_ex_ready & is_go_hi;
+// Pure-FF IS->EX admission: severs u_dcache, u_fpu_wrap, AND u_div_r4 from IS/is_pkt/ex_q/u_id_rf!
+// Factored ex_fast_ok cuts 2 LUT levels off d2_v/d1b_v -> is_ctl_ok -> is_adv -> u_id_rf!
+wire ex_fast_ok       = ~ex_v | (ex_q.is_fast_unit & (~ex_q.is_mul | mul_st[1]) & ~flush_pipe_q);
+wire is_ex_ready      = ex_fast_ok & (~ex_v | d1_fast_free);
+wire is_ctl_ok        = is_go_hi & ex_fast_ok & (~ex_v | d1_fast_free);
 wire is_adv           = ~is_v | (is_ctl_ok & ~(is_blk0 | is_blk1 | is_blk2 | is_blk3));
 assign ex_ready_to_rf = is_adv;
 
@@ -2152,6 +2170,14 @@ wire d2_next_sp_dual_w = d2_q.is_mem & ~dc_d2_exc_valid & d2_q.rd_we & ~d2_q.rd_
                          d2_q.upd_we & (d2_q.rd[0] == d2_q.upd_ra[0]) &
                          (d2_q.rd[5:1] != d2_q.upd_ra[5:1]);
 
+pipe_op_t d1_to_d1b_w;
+always_comb begin
+	d1_to_d1b_w              = d1_q;
+	d1_to_d1b_w.rd_val[31:0] = d1_rd_val_lo;
+	d1_to_d1b_w.cr_val       = d1_cr_val_eff;
+end
+wire [PIPE_W-1:0] d1_to_d1b_vec = d1_to_d1b_w;
+
 // =========================================================================
 // Reset-Free, Flush-Free Data-Path Payload Registers
 // Zero reset/flush fanout; zero dc_d2_resp_valid on WB/D1A/EX payloads!
@@ -2205,23 +2231,31 @@ always_ff @(posedge clk) begin
 	if (d2_advance & ~wb_lfs_pend_q & d2_q.is_mem & d2_q.is_stwcx & ~dc_d2_exc_valid)
 		stwcx_ok_q <= dc_d2_stwcx_ok;
 
-	// D1B -> D2 payload & load masks (only d2_slot_ready; ZERO d1b_v / flush / reset!)
-	if (d2_slot_ready) begin
-		d2_q          <= d1b_q;
+	// D1B -> D2 payload & load masks (8-bank replicated 4-input ENA -> <=53 FFs per LUT!)
+	if (d2_en_b[0]) d2_vec_q[52:0]         <= d1b_vec_q[52:0];
+	if (d2_en_b[1]) d2_vec_q[105:53]       <= d1b_vec_q[105:53];
+	if (d2_en_b[2]) d2_vec_q[158:106]      <= d1b_vec_q[158:106];
+	if (d2_en_b[3]) d2_vec_q[211:159]      <= d1b_vec_q[211:159];
+	if (d2_en_b[4]) d2_vec_q[264:212]      <= d1b_vec_q[264:212];
+	if (d2_en_b[5]) d2_vec_q[PIPE_W-1:265] <= d1b_vec_q[PIPE_W-1:265];
+	if (d2_en_b[6]) begin
 		d2_ld_gmask_q <= d1b_ld_gmask_q;
-		d2_ld_fmask_q <= d1b_ld_fmask_q;
 		d2_fwd_idx    <= d1b_fwd_idx;
 	end
+	if (d2_en_b[7]) d2_ld_fmask_q <= d1b_ld_fmask_q;
 
-	// D1A -> D1B payload & load masks (only d1b_slot_ready; ZERO d1_v / flush / reset!)
-	if (d1b_slot_ready) begin
-		d1b_q              <= d1_q;
-		d1b_q.rd_val[31:0] <= d1_rd_val_lo;
-		d1b_q.cr_val       <= d1_cr_val_eff;
-		d1b_ld_gmask_q     <= d1_ld_gmask_q;
-		d1b_ld_fmask_q     <= d1_ld_fmask_q;
-		d1b_fwd_idx        <= d1_fwd_idx;
+	// D1A -> D1B payload & load masks (8-bank replicated 5-input ENA -> <=53 FFs per LUT!)
+	if (d1b_en_b[0]) d1b_vec_q[52:0]         <= d1_to_d1b_vec[52:0];
+	if (d1b_en_b[1]) d1b_vec_q[105:53]       <= d1_to_d1b_vec[105:53];
+	if (d1b_en_b[2]) d1b_vec_q[158:106]      <= d1_to_d1b_vec[158:106];
+	if (d1b_en_b[3]) d1b_vec_q[211:159]      <= d1_to_d1b_vec[211:159];
+	if (d1b_en_b[4]) d1b_vec_q[264:212]      <= d1_to_d1b_vec[264:212];
+	if (d1b_en_b[5]) d1b_vec_q[PIPE_W-1:265] <= d1_to_d1b_vec[PIPE_W-1:265];
+	if (d1b_en_b[6]) begin
+		d1b_ld_gmask_q <= d1_ld_gmask_q;
+		d1b_fwd_idx    <= d1_fwd_idx;
 	end
+	if (d1b_en_b[7]) d1b_ld_fmask_q <= d1_ld_fmask_q;
 
 	// EX -> D1A payload, ALU results & load masks (pure-FF d1_fast_free; ZERO dc_ex_ready / dc_d2_resp_valid / flush / reset!)
 	if (d1_fast_free) begin
