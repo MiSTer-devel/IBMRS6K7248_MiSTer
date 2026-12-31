@@ -20,6 +20,7 @@
 
 module IBMRS6K7248_system
 #(
+	parameter bit          USE_PPC604_V2 = 1'b1,  // 1: 8-stage ppc604_core (604/604e); 0: legacy DSPPC604
 	parameter int unsigned CPU_HZ    = 109_090_909,
 	parameter int unsigned BUS_HZ    = 60_000_000,
 	parameter int unsigned TB_HZ     = 16_666_667,
@@ -37,6 +38,7 @@ module IBMRS6K7248_system
 	input  logic         reset_bus,       // active-high planar reset (in clk_bus)
 	input  logic         pll_pause_req,   // live PLL C1 reconfig pause request (async)
 	output logic         pll_pause_ack,   // CPU & L2 quiescent acknowledge (in clk)
+	input  logic [3:0]   hid1_pll_cfg,    // live PLL ratio bits for 604e HID1[0:3] (async)
 	input  logic [31:0]  reset_pc,
 	input  logic [8:0]   simm_cfg,        // SIMM pairs up to 192 MB (in clk_bus)
 	input  logic         rom_512k,        // 512 KB ROM flag (in clk_bus)
@@ -177,11 +179,13 @@ logic [28:0]  l2_ddr_addr;
 logic [63:0]  l2_ddr_dout, l2_ddr_din;
 
 // CPU <-> L2 signals (in clk)
-logic         cpu_c_req, cpu_c_we, cpu_c_line, cpu_c_ack;
+logic         cpu_c_req, cpu_c_we, cpu_c_line, cpu_c_dcbz, cpu_c_ack;
 logic [31:2]  cpu_c_addr;
 logic [3:0]   cpu_c_be;
 logic [255:0] cpu_c_wdata, cpu_c_rdata;
 logic         cpu_ext_irq, cpu_tb_tick;
+logic         cpu_quiescent;
+logic         l2_pmu_hit, l2_pmu_miss;
 logic         l1_snoop_req, l1_snoop_we, l1_snoop_ack;
 logic [31:5]  l1_snoop_addr;
 
@@ -225,6 +229,10 @@ logic [79:0]  bank_start_s1, bank_start_s2, bank_end_s1, bank_end_s2;
 logic [63:0]  bk_base_s1, bk_base_s2;
 (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON" *)
 logic         rom_512k_s1, rom_512k_s2;
+(* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON" *)
+logic         mode_604e_s1, mode_604e_s2;
+(* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS; -name DONT_MERGE_REGISTER ON; -name PRESERVE_REGISTER ON" *)
+logic [3:0]   hid1_pll_s1, hid1_pll_s2;
 
 always_ff @(posedge clk) begin
 	bank_en_s1    <= bus_bank_en;
@@ -243,6 +251,10 @@ always_ff @(posedge clk) begin
 	bk_base_s2    <= bk_base_s1;
 	rom_512k_s1   <= rom_512k;
 	rom_512k_s2   <= rom_512k_s1;
+	mode_604e_s1  <= (planar_id == 8'hF6); // 7248-133 -> MPC604e (PVR 0x00090204, 32K/32K L1)
+	mode_604e_s2  <= mode_604e_s1;
+	hid1_pll_s1   <= hid1_pll_cfg;
+	hid1_pll_s2   <= hid1_pll_s1;
 end
 
 // ---- Floating memory-bus value crossing (clk -> clk_bus) -------------------
@@ -407,12 +419,13 @@ logic         cpu_c_inflight;
 logic         dma_inflight;
 logic [3:0]   quiesce_cnt;
 
-wire          block_cpu_c  = pause_gate & ~cpu_c_inflight & ~l1_snoop_req;
+wire          cpu_quiet_ok = USE_PPC604_V2 ? cpu_quiescent : 1'b1;
+wire          block_cpu_c  = pause_gate & cpu_quiet_ok & ~cpu_c_inflight & ~l1_snoop_req;
 wire          block_dma    = pause_gate & ~dma_inflight;
 wire          l2_c_req     = cpu_c_req & ~block_cpu_c;
 assign        l2_dma_req   = cpu_dm_pend & ~block_dma;
-wire          l2_enable_g  = ~(pause_gate & ~cpu_c_inflight & ~dma_inflight);
-wire          l2_all_quiet = pause_gate && l2_ready &&
+wire          l2_enable_g  = ~(pause_gate & cpu_quiet_ok & ~cpu_c_inflight & ~dma_inflight);
+wire          l2_all_quiet = pause_gate && cpu_quiet_ok && l2_ready &&
                              !cpu_c_inflight && !dma_inflight &&
                              !l2_c_req && !l2_dma_req &&
                              !cpu_c_ack && !l2_dma_ack &&
@@ -454,24 +467,66 @@ always_ff @(posedge clk) begin
 	end
 end
 
-// ---- PowerPC 604 CPU (16 KB L1I + 16 KB L1D) + 128 KB Write-Back L2 --------
-DSPPC604 #(
-	.IC_IDXW (7),
-	.DC_IDXW (7),
-	.PERF    (PERF),
-	.LE_MODE (LE_MODE)
-) cpu (
-	.clk, .reset(cpu_reset), .reset_pc,
-	.ext_irq(cpu_ext_irq), .tb_tick(cpu_tb_tick),
-	.mem_req(cpu_c_req), .mem_we(cpu_c_we), .mem_line(cpu_c_line), .mem_addr(cpu_c_addr), .mem_be(cpu_c_be),
-	.mem_wdata(cpu_c_wdata), .mem_ack(cpu_c_ack), .mem_rdata(cpu_c_rdata),
-	.snoop_req(l1_snoop_req), .snoop_we(l1_snoop_we), .snoop_addr(l1_snoop_addr), .snoop_ack(l1_snoop_ack),
-	.trace_valid, .trace_last, .trace_pc, .trace_insn, .trace_fold(), .trace_fold_insn(),
-	.trace_reg2_we(), .trace_reg2_idx(), .trace_reg2_val(), .trace_reg_we, .trace_reg_idx, .trace_reg_val,
-	.trace_cr(), .trace_xer(), .trace_lr, .trace_ctr, .trace_fpscr(), .trace_msr,
-	.trace_dreq, .trace_dwe, .trace_dkind(), .trace_daddr, .trace_dbe(), .trace_dwdata(),
-	.perf_cnt(), .dbg_ev(), .dbg_rec()
-);
+// ---- PowerPC 604/604e CPU + 128 KB Write-Back L2 ---------------------------
+generate
+	if (USE_PPC604_V2) begin : gen_ppc604_v2
+		ppc604_core #(
+			.PERF    (PERF),
+			.LE_MODE (LE_MODE)
+		) cpu (
+			.clk           (clk),
+			.reset         (cpu_reset),
+			.reset_pc      (reset_pc),
+			.mode_604e     (mode_604e_s2),
+			.hid1_pll_cfg  (hid1_pll_s2),
+			.ext_irq       (cpu_ext_irq),
+			.tb_tick       (cpu_tb_tick),
+			.bus_mchk_err  (1'b0),
+			.fetch_pause   (pause_gate),
+			.cpu_quiescent (cpu_quiescent),
+			.pmu_l2_hit    (l2_pmu_hit),
+			.pmu_l2_miss   (l2_pmu_miss),
+			.mem_req       (cpu_c_req),
+			.mem_we        (cpu_c_we),
+			.mem_line      (cpu_c_line),
+			.mem_dcbz      (cpu_c_dcbz),
+			.mem_addr      (cpu_c_addr),
+			.mem_be        (cpu_c_be),
+			.mem_wdata     (cpu_c_wdata),
+			.mem_ack       (cpu_c_ack),
+			.mem_rdata     (cpu_c_rdata),
+			.snoop_req     (l1_snoop_req),
+			.snoop_we      (l1_snoop_we),
+			.snoop_addr    (l1_snoop_addr),
+			.snoop_ack     (l1_snoop_ack),
+			.trace_valid, .trace_last, .trace_pc, .trace_insn, .trace_fold(), .trace_fold_insn(),
+			.trace_reg2_we(), .trace_reg2_idx(), .trace_reg2_val(), .trace_reg_we, .trace_reg_idx, .trace_reg_val,
+			.trace_cr(), .trace_xer(), .trace_lr, .trace_ctr, .trace_fpscr(), .trace_msr,
+			.trace_dreq, .trace_dwe, .trace_dkind(), .trace_daddr, .trace_dbe(), .trace_dwdata(),
+			.perf_cnt(), .dbg_ev(), .dbg_rec()
+		);
+	end else begin : gen_dsppc604
+		assign cpu_c_dcbz    = 1'b0;
+		assign cpu_quiescent = 1'b1;
+		DSPPC604 #(
+			.IC_IDXW (7),
+			.DC_IDXW (7),
+			.PERF    (PERF),
+			.LE_MODE (LE_MODE)
+		) cpu (
+			.clk, .reset(cpu_reset), .reset_pc,
+			.ext_irq(cpu_ext_irq), .tb_tick(cpu_tb_tick),
+			.mem_req(cpu_c_req), .mem_we(cpu_c_we), .mem_line(cpu_c_line), .mem_addr(cpu_c_addr), .mem_be(cpu_c_be),
+			.mem_wdata(cpu_c_wdata), .mem_ack(cpu_c_ack), .mem_rdata(cpu_c_rdata),
+			.snoop_req(l1_snoop_req), .snoop_we(l1_snoop_we), .snoop_addr(l1_snoop_addr), .snoop_ack(l1_snoop_ack),
+			.trace_valid, .trace_last, .trace_pc, .trace_insn, .trace_fold(), .trace_fold_insn(),
+			.trace_reg2_we(), .trace_reg2_idx(), .trace_reg2_val(), .trace_reg_we, .trace_reg_idx, .trace_reg_val,
+			.trace_cr(), .trace_xer(), .trace_lr, .trace_ctr, .trace_fpscr(), .trace_msr,
+			.trace_dreq, .trace_dwe, .trace_dkind(), .trace_daddr, .trace_dbe(), .trace_dwdata(),
+			.perf_cnt(), .dbg_ev(), .dbg_rec()
+		);
+	end
+endgenerate
 
 IBMRS6K7248_l2cache #(
 	.SETS_LOG2 (L2_SETS_LOG2)
@@ -483,8 +538,8 @@ IBMRS6K7248_l2cache #(
 	.flush_all_req     (1'b0),
 	.inval_all_req     (1'b0),
 	.flush_all_ack     (),
-	.pmu_l2_hit        (),
-	.pmu_l2_miss       (),
+	.pmu_l2_hit        (l2_pmu_hit),
+	.pmu_l2_miss       (l2_pmu_miss),
 
 	.bank_en           (bank_en_s2),
 	.bank_start        (bank_start_s2),
@@ -500,7 +555,7 @@ IBMRS6K7248_l2cache #(
 	.c_req             (l2_c_req),
 	.c_we              (cpu_c_we),
 	.c_line            (cpu_c_line),
-	.c_dcbz            (1'b0),
+	.c_dcbz            (cpu_c_dcbz),
 	.c_addr            (cpu_c_addr),
 	.c_be              (cpu_c_be),
 	.c_wdata           (cpu_c_wdata),

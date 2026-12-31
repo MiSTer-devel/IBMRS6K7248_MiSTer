@@ -30,16 +30,17 @@ set_global_assignment -name FINAL_PLACEMENT_OPTIMIZATION ALWAYS
 set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
 set_global_assignment -name OPTIMIZATION_MODE "HIGH PERFORMANCE EFFORT"
 set_global_assignment -name ALLOW_POWER_UP_DONT_CARE OFF
-set_global_assignment -name QII_AUTO_PACKED_REGISTERS NORMAL
+set_global_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS"
 set_global_assignment -name ROUTER_LCELL_INSERTION_AND_LOGIC_DUPLICATION ON
 set_global_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC ON
 set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_DUPLICATION OFF
 set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING ON
 set_global_assignment -name OPTIMIZATION_TECHNIQUE SPEED
+set_global_assignment -name AUTO_RESOURCE_SHARING ON
 set_global_assignment -name MUX_RESTRUCTURE ON
 set_global_assignment -name REMOVE_REDUNDANT_LOGIC_CELLS ON
 set_global_assignment -name AUTO_DELAY_CHAINS_FOR_HIGH_FANOUT_INPUT_PINS ON
-set_global_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON
+set_global_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA OFF
 set_global_assignment -name ADV_NETLIST_OPT_SYNTH_WYSIWYG_REMAP ON
 set_global_assignment -name SYNTH_GATED_CLOCK_CONVERSION ON
 set_global_assignment -name PRE_MAPPING_RESYNTHESIS ON
@@ -47,8 +48,23 @@ set_global_assignment -name ROUTER_CLOCKING_TOPOLOGY_ANALYSIS ON
 set_global_assignment -name ECO_OPTIMIZE_TIMING ON
 set_global_assignment -name PERIPHERY_TO_CORE_PLACEMENT_AND_ROUTING_OPTIMIZATION ON
 set_global_assignment -name PHYSICAL_SYNTHESIS_ASYNCHRONOUS_SIGNAL_PIPELINING ON
-set_global_assignment -name ALM_REGISTER_PACKING_EFFORT MEDIUM
+set_global_assignment -name ALM_REGISTER_PACKING_EFFORT HIGH
 set_global_assignment -name SEED 2
+
+# Per-hierarchy area trims ONLY on relaxed non-critical blocks; keep SPEED globally for
+# ppc604_core, l2cache, ascal/osd (148.5 MHz HDMI), scsitgt, and timing-sensitive 60 MHz blocks
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|IBMRS6K7248_system:system|IBMRS6K7248_machine:machine|IBMRS6K7248_kbc:kbc"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|IBMRS6K7248_system:system|IBMRS6K7248_machine:machine|IBMRS6K7248_rtc:rtc"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|IBMRS6K7248_system:system|IBMRS6K7248_machine:machine|IBMRS6K7248_fdc:fdc"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|IBMRS6K7248_system:system|IBMRS6K7248_machine:machine|IBMRS6K7248_cs4232:cs4232"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|IBMRS6K7248_system:system|IBMRS6K7248_machine:machine|IBMRS6K7248_sb:sb"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|IBMRS6K7248_system:system|IBMRS6K7248_machine:machine|IBMRS6K7248_pic:pic"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|IBMRS6K7248_system:system|IBMRS6K7248_machine:machine|IBMRS6K7248_pit:pit"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|IBMRS6K7248_opl:opl"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|hps_io:hps_io"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|pll_cfg:pll_cfg"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "audio_out:audio_out"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "pll_hdmi_adj:pll_hdmi_adj"
 
 
 # CD audio: the CD drive's player (PLAY AUDIO from CUE/BIN and CHD images; needs the ibmrs6k Main); comment out to leave it out
@@ -66,13 +82,13 @@ set_global_assignment -name VERILOG_MACRO "IBMRS6K7248_ATAPI=1"
 #do not enable DEBUG_NOHDMI in release!
 #set_global_assignment -name VERILOG_MACRO "MISTER_DEBUG_NOHDMI=1"
 
-# disable bilinear filtering when downscaling
-#set_global_assignment -name VERILOG_MACRO "MISTER_DOWNSCALE_NN=1"
+# disable bilinear filtering when downscaling (saves ~800 ALMs + DSPs in ascal)
+set_global_assignment -name VERILOG_MACRO "MISTER_DOWNSCALE_NN=1"
 
 # disable adaptive scanline filtering
 set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_ADAPTIVE=1"
 
-#use only 1MB per frame for scaler to free ~21MB DDR3 RAM
+# Keep 8MB ascal framebuffer: 1024x768/1280x1024 RGB24 exceeds 2MB MISTER_SMALL_VBUF
 #set_global_assignment -name VERILOG_MACRO "MISTER_SMALL_VBUF=1"
 
 # Disable YC / Composite output to save some resources

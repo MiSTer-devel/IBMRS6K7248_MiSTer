@@ -6,7 +6,7 @@
 //
 //  Clocks from one 1200.0 MHz VCO PLL (rtl/pll.v):
 //    clk_bus   60.0 MHz   planar peripherals, SCSI target, OPL2, invariant 16.67 MHz timebase
-//    clk_cpu   80.0 MHz   CPU & 128 KB L2 cache (default C1=15 on legacy 604, C1=11 109.1 MHz on V2; live AN-661 66.7..133.3 MHz)
+//    clk_cpu  109.1 MHz   ppc604_core (604/604e) & 128 KB L2 cache (default C1=11; live AN-661 66.7..133.3 MHz)
 //    clk_mem  100.0 MHz   4-port HPS DDR3 arbiter (up to 192 MB RAM + ROM + S3 VRAM + PCnet), hps_io, S3 video scanout
 //
 //  The picture is the S3 Vision864's (IBMRS6K7248_s3video: its VRAM in the
@@ -33,10 +33,10 @@ module emu
 	`include "sys/emu_ports.vh"
 );
 
-`ifdef IBMRS6K7248_PPC604_V2
-localparam bit USE_PPC604_V2 = 1'b1;
-`else
+`ifdef IBMRS6K7248_DSPPC604
 localparam bit USE_PPC604_V2 = 1'b0;
+`else
+localparam bit USE_PPC604_V2 = 1'b1;
 `endif
 
 `ifdef IBMRS6K7248_CPU133
@@ -151,11 +151,11 @@ localparam CONF_STR = {
 	"P5SC3,NVR,NVRAM image;",
 	// Planar ID (port 0852): 0=7248-100 (0xF5), 1=Power Series 850 (0xF1), 2=7248-120 (0xF4), 3=7248-133 (0xF6)
 	"P5O[17:16],Model,7248-100,Power Series 850,7248-120,7248-133;",
-	// Live AN-661 pll_cfg C1 speed selection (ordered ascending so Enter steps safely on hardware)
-`ifdef IBMRS6K7248_PPC604_V2
-	"P5O[20:18],CPU Speed,109.1MHz,120MHz,133.3MHz,66.7MHz,80MHz,100MHz;",
-`else
+	// Live AN-661 pll_cfg C1 speed selection
+`ifdef IBMRS6K7248_DSPPC604
 	"P5O[20:18],CPU Speed,80MHz,100MHz,109.1MHz,120MHz,133.3MHz,66.7MHz;",
+`else
+	"P5O[20:18],CPU Speed,109.1MHz,120MHz,133.3MHz,100MHz,80MHz,66.7MHz;",
 `endif
 
 	"v,0;",
@@ -187,8 +187,9 @@ wire        mgmt_waitrequest, mgmt_read, mgmt_write;
 wire  [5:0] mgmt_address;
 wire [31:0] mgmt_writedata;
 wire        pll_pause_req, pll_pause_ack;
+wire  [3:0] hid1_pll_cfg;
 
-// Map ascending OSD CPU Speed menu choice onto IBMRS6K7248_pll_ctrl speed_sel encoding:
+// Map OSD CPU Speed menu choice onto IBMRS6K7248_pll_ctrl speed_sel encoding:
 //   pll_ctrl: 0=109.1MHz(11), 1=120MHz(10), 2=133.3MHz(9), 3=100MHz(12), 4=80MHz(15), 5=66.7MHz(18)
 reg [2:0] pll_speed_sel;
 always @(*) begin
@@ -197,9 +198,9 @@ always @(*) begin
 			3'd0:    pll_speed_sel = 3'd0; // 109.1 MHz
 			3'd1:    pll_speed_sel = 3'd1; // 120.0 MHz
 			3'd2:    pll_speed_sel = 3'd2; // 133.3 MHz
-			3'd3:    pll_speed_sel = 3'd5; // 66.7 MHz
+			3'd3:    pll_speed_sel = 3'd3; // 100.0 MHz
 			3'd4:    pll_speed_sel = 3'd4; // 80.0 MHz
-			3'd5:    pll_speed_sel = 3'd3; // 100.0 MHz
+			3'd5:    pll_speed_sel = 3'd5; // 66.7 MHz
 			default: pll_speed_sel = 3'd0;
 		endcase
 	end else begin
@@ -225,7 +226,7 @@ IBMRS6K7248_pll_ctrl #(.INIT_DIV(CPU_DIV)) pll_ctrl
 	.pause_ack(pll_pause_ack),
 	.busy(),
 	.active_div(),
-	.hid1_pll_cfg(),
+	.hid1_pll_cfg(hid1_pll_cfg),
 	.mgmt_waitrequest,
 	.mgmt_read,
 	.mgmt_write,
@@ -399,7 +400,6 @@ always @(posedge clk_mem) begin
 	if (~ioctl_download & dl_q & rom_dl) begin rom_dl <= 0; rom_loaded <= 1; end
 end
 wire rom_up_busy;
-assign ioctl_wait = rom_up_busy | (rom_rst_cnt != 4'd0);
 
 reg  [1:0] locked_m = 0;
 always @(posedge clk_mem) locked_m <= {locked_m[0], pll_locked};
@@ -422,6 +422,7 @@ always @(posedge clk_mem) begin
 	cpu_reset_m <= reset_in[2] | ~locked_m[1] | rom_dl | ~rom_loaded;
 	mem_reset_m <= ~locked_m[1] | (reset_in[2] & ~rom_dl) | (rom_rst_cnt != 4'd0);
 end
+assign ioctl_wait = rom_up_busy | (rom_rst_cnt != 4'd0) | mem_reset_m;
 
 // the settings the machine runs with: the OSD's, taken while the machine is in reset (Apply and
 // reset, the board's reset, a core load, a ROM load). "Changes pending" while an OSD setting differs:
@@ -485,7 +486,7 @@ wire         vid_ce, vid_hs, vid_vs, vid_hblank, vid_vblank;
 wire   [7:0] vid_r, vid_g, vid_b;
 assign DDRAM_CLK = clk_mem;
 
-IBMRS6K7248_system #(.BUS_HZ(BUS_HZ), .TB_HZ(TB_HZ)) system
+IBMRS6K7248_system #(.USE_PPC604_V2(USE_PPC604_V2), .BUS_HZ(BUS_HZ), .TB_HZ(TB_HZ)) system
 (
 	.clk(clk_cpu),
 	.reset(cpu_reset),
@@ -493,6 +494,7 @@ IBMRS6K7248_system #(.BUS_HZ(BUS_HZ), .TB_HZ(TB_HZ)) system
 	.reset_bus(bus_reset),
 	.pll_pause_req(pll_pause_req),
 	.pll_pause_ack(pll_pause_ack),
+	.hid1_pll_cfg(hid1_pll_cfg),
 	.reset_pc(32'hFFF00100),
 	.simm_cfg(simm_b[1]),
 	.rom_512k(rom_512k_b[1]),
@@ -501,7 +503,7 @@ IBMRS6K7248_system #(.BUS_HZ(BUS_HZ), .TB_HZ(TB_HZ)) system
 	.clk_b(clk_mem),
 	.reset_b(cpu_reset_m),
 	.reset_mem(mem_reset_m),
-	.up_wr(rom_wr & (rom_rst_cnt == 4'd0)),
+	.up_wr(rom_wr & (rom_rst_cnt == 4'd0) & ~mem_reset_m),
 	.up_addr(ioctl_addr),
 	.up_data(ioctl_dout),
 	.up_busy(rom_up_busy),
