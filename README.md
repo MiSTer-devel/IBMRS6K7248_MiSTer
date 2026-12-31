@@ -18,25 +18,25 @@ A single 1200 MHz PLL VCO drives the 60 MHz motherboard bus, the 100 MHz HPS DDR
 
 ## Cyclone V Fit and 4-Corner Timing
 
-Measured on Quartus Prime 17.0.2 Lite Edition (seed 6) with full 4-corner TimeQuest analysis (-40 C to 100 C, Slow and Fast corners):
+Measured on Quartus Prime 17.0.2 Lite Edition (seed 7) with full 4-corner TimeQuest analysis (-40 C to 100 C, Slow and Fast corners):
 
 | Metric | Used | Available | Utilization |
 | --- | ---: | ---: | ---: |
-| ALMs | 38,224 | 41,910 | 91.2% |
-| Registers | 47,818 | — | — |
+| ALMs | 37,955 | 41,910 | 90.6% |
+| Registers | 47,348 | — | — |
 | M10K blocks | 483 | 553 | 87.3% |
 | DSP blocks | 46 | 112 | 41.1% |
 | MLAB bits | 0 | — | 0.0% |
-| Peak interconnect | — | — | 70.0% |
+| Peak interconnect | — | — | 60.0% |
 
-| Clock Domain | Target MHz | Slow 100C Fmax | Slow -40C Fmax | Worst Setup Slack | Worst Hold Slack | TNS |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| clk_cpu | 109.09 | 110.56 MHz | 113.15 MHz | +0.121 ns | +0.148 ns | 0.000 ns |
-| clk_bus | 60.00 | 66.74 MHz | 65.20 MHz | +1.328 ns | +0.118 ns | 0.000 ns |
-| clk_mem | 100.00 | 109.29 MHz | 106.30 MHz | +0.593 ns | +0.120 ns | 0.000 ns |
-| pll_hdmi | 148.54 | 155.04 MHz | 152.42 MHz | +0.171 ns | +0.119 ns | 0.000 ns |
+| Clock Domain | Target MHz | Slow 100C Fmax | Slow -40C Fmax | Worst Setup Slack | TNS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| clk_cpu | 109.09 | 110.29 MHz | 111.76 MHz | +0.099 ns | 0.000 ns |
+| clk_bus | 60.00 | 69.06 MHz | 68.23 MHz | — | 0.000 ns |
+| clk_mem | 100.00 | 108.23 MHz | 108.08 MHz | — | 0.000 ns |
+| pll_hdmi | 148.54 | 161.52 MHz | 156.40 MHz | +0.338 ns | 0.000 ns |
 
-All Setup, Hold, Recovery, Removal, and Minimum Pulse Width checks pass with 0.000 ns TNS across all four corners, zero dropped M10K inferences, and zero DRC errors.
+Across all four corners and every clock domain, design-wide worst Setup slack is +0.099 ns, worst Hold slack is +0.107 ns, and all Setup, Hold, Recovery, Removal, and Minimum Pulse Width checks pass with 0.000 ns TNS, zero dropped M10K inferences, and zero DRC errors.
 
 ## Accuracy, Tradeoffs, and Known Limitations
 
