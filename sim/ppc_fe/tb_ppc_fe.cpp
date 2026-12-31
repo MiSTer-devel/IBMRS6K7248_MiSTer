@@ -1464,6 +1464,162 @@ static void test_directed_audit_regressions(FeHarness& h) {
 	std::printf("  PASS: dec.bo, mid-fill & same-cycle icbi/snoop coherency, was_fold+br_taken & d2_stall verified.\n");
 }
 
+// Test 6: Directed ITLB-Miss-on-L1I-Hit & 604e 32 KB Synonym-Hit Word-Parity / Endian Matrix
+static void test_itlb_miss_l1i_hit_and_synonym_parity_matrix(FeHarness& h) {
+	std::printf("[TEST 6] ITLB-Miss-on-L1I-Hit & 604e 32 KB Synonym-Hit Parity/Endian Matrix (pc[2]=0/1, BE/LE)...\n");
+
+	for (int le = 0; le <= 1; le++) {
+		// 6a. ITLB-miss on warm L1I line (604 & 604e, BE & LE, all 8 word offsets w=0..7 incl. pc[2]=0 & pc[2]=1)
+		for (int m604e = 0; m604e <= 1; m604e++) {
+			h.phys_mem.clear();
+			h.vmap.clear();
+
+			for (int w = 0; w < 16; w++) {
+				h.write_phys(0x00400000u + 4 * w, enc_addi(3, 4, 0x100 + w));
+				h.write_phys(0x00401000u + 4 * w, enc_addi(3, 4, 0x200 + w));
+			}
+			// Warm L1I for page EA=0x00040000 -> PA=0x00401000 with 0-cycle ITLB hit
+			h.map_page(0x0003F000u, 0x00400000u, 0x2, 0);
+			h.map_page(0x00040000u, 0x00401000u, 0x2, 0);
+			h.write_phys(0x00400FF8u, enc_addi(5, 5, 0x71));
+			h.write_phys(0x00400FFCu, enc_addi(5, 5, 0x72));
+
+			h.reset_dut(0x00040000u, m604e != 0);
+			h.top->msr_le = le;
+
+			int warm_cnt = 0;
+			for (int c = 0; c < 80 && warm_cnt < 12; c++) {
+				if (h.top->rf_ex_valid) {
+					uint32_t w = (h.top->rf_ex_pc - 0x00040000u) >> 2;
+					uint32_t exp = enc_addi(3, 4, 0x200 + (w ^ uint32_t(le)));
+					assert(h.top->rf_ex_insn == exp);
+					warm_cnt++;
+				}
+				h.tick();
+			}
+			assert(warm_cnt == 12);
+
+			// Poison backing RAM so any unexpected L1I refill is caught, and switch EA=0x00040000
+			// to a 3-cycle ITLB miss walk (forcing IC_PIPE -> if2_stall -> IC_ITLB_WAIT -> ic_hit -> IC_ANS)
+			for (int w = 0; w < 16; w++) {
+				h.write_phys(0x00401000u + 4 * w, enc_addi(3, 4, 0x600 + w));
+			}
+			h.map_page(0x00040000u, 0x00401000u, 0x2, 3);
+			uint32_t fills_before = h.mem_req_count;
+
+			// Redirect directly to every word offset w=0..7 (both pc[2]=0 and pc[2]=1)
+			for (int start_w = 0; start_w < 8; start_w++) {
+				uint32_t target_pc = 0x00040000u + 4u * start_w;
+				h.top->redir_valid = 1;
+				h.top->redir_pc    = target_pc;
+				h.tick();
+				h.top->redir_valid = 0;
+
+				int got = 0;
+				for (int c = 0; c < 50 && got < 3; c++) {
+					if (h.top->rf_ex_valid) {
+						uint32_t exp_pc = target_pc + 4u * got;
+						uint32_t w      = (exp_pc - 0x00040000u) >> 2;
+						uint32_t exp_in = enc_addi(3, 4, 0x200 + (w ^ uint32_t(le)));
+						if (h.top->rf_ex_pc != exp_pc || h.top->rf_ex_insn != exp_in) {
+							std::fprintf(stderr,
+							             "FAIL ITLB-miss-L1I-hit (le=%d 604e=%d start_w=%d got=%d): pc=0x%08x insn=0x%08x exp=0x%08x\n",
+							             le, m604e, start_w, got, h.top->rf_ex_pc, h.top->rf_ex_insn, exp_in);
+							std::exit(1);
+						}
+						got++;
+					}
+					h.tick();
+				}
+				assert(got == 3);
+			}
+			assert(h.mem_req_count == fills_before);
+
+			// Also test sequential page-crossing 0x0003FFF8 -> 0x0003FFFC -> 0x00040000 -> 0x00040004
+			// into the ITLB-missing warm L1I page
+			h.top->redir_valid = 1;
+			h.top->redir_pc    = 0x0003FFF8u;
+			h.tick();
+			h.top->redir_valid = 0;
+			int seq_got = 0;
+			for (int c = 0; c < 60 && seq_got < 4; c++) {
+				if (h.top->rf_ex_valid) {
+					uint32_t exp_pc = 0x0003FFF8u + 4u * seq_got;
+					uint32_t exp_in = (seq_got < 2)
+						? enc_addi(5, 5, ((seq_got ^ le) == 0) ? 0x71 : 0x72)
+						: enc_addi(3, 4, 0x200 + ((uint32_t(seq_got - 2)) ^ uint32_t(le)));
+					assert(h.top->rf_ex_pc == exp_pc && h.top->rf_ex_insn == exp_in);
+					seq_got++;
+				}
+				h.tick();
+			}
+			assert(seq_got == 4);
+		}
+
+		// 6b. 604e 32 KB L1I synonym-hit across all 8 word offsets (pc[2]=0 & pc[2]=1, BE & LE),
+		//     both on fast ITLB hit (latency=0) and after multi-cycle ITLB miss (latency=3)
+		h.phys_mem.clear();
+		h.vmap.clear();
+		for (int w = 0; w < 16; w++) {
+			h.write_phys(0x00501000u + 4 * w, enc_addi(6, 7, 0x300 + w));
+		}
+		h.map_page(0x00060000u, 0x00501000u, 0x2, 0); // EA[12] = 0
+		h.map_page(0x00071000u, 0x00501000u, 0x2, 0); // EA[12] = 1 (fast ITLB synonym)
+		h.map_page(0x00091000u, 0x00501000u, 0x2, 3); // EA[12] = 1 (ITLB-miss + synonym)
+
+		h.reset_dut(0x00060000u, true);
+		h.top->msr_le = le;
+
+		int warm_syn = 0;
+		for (int c = 0; c < 80 && warm_syn < 12; c++) {
+			if (h.top->rf_ex_valid) {
+				uint32_t w = (h.top->rf_ex_pc - 0x00060000u) >> 2;
+				assert(h.top->rf_ex_insn == enc_addi(6, 7, 0x300 + (w ^ uint32_t(le))));
+				warm_syn++;
+			}
+			h.tick();
+		}
+		assert(warm_syn == 12);
+
+		// Poison backing RAM so synonym hit in opposite half-set is proven without refill
+		for (int w = 0; w < 16; w++) {
+			h.write_phys(0x00501000u + 4 * w, enc_addi(6, 7, 0x700 + w));
+		}
+		uint32_t syn_fills_before = h.mem_req_count;
+
+		for (uint32_t base_ea : { 0x00071000u, 0x00091000u }) {
+			for (int start_w = 0; start_w < 8; start_w++) {
+				uint32_t target_pc = base_ea + 4u * start_w;
+				h.top->redir_valid = 1;
+				h.top->redir_pc    = target_pc;
+				h.tick();
+				h.top->redir_valid = 0;
+
+				int got = 0;
+				for (int c = 0; c < 60 && got < 2; c++) {
+					if (h.top->rf_ex_valid) {
+						uint32_t exp_pc = target_pc + 4u * got;
+						uint32_t w      = (exp_pc - base_ea) >> 2;
+						uint32_t exp_in = enc_addi(6, 7, 0x300 + (w ^ uint32_t(le)));
+						if (h.top->rf_ex_pc != exp_pc || h.top->rf_ex_insn != exp_in) {
+							std::fprintf(stderr,
+							             "FAIL 604e synonym parity (le=%d base=0x%08x start_w=%d got=%d): pc=0x%08x insn=0x%08x exp=0x%08x\n",
+							             le, base_ea, start_w, got, h.top->rf_ex_pc, h.top->rf_ex_insn, exp_in);
+							std::exit(1);
+						}
+						got++;
+					}
+					h.tick();
+				}
+				assert(got == 2);
+			}
+		}
+		assert(h.mem_req_count == syn_fills_before);
+	}
+	h.top->msr_le = 0;
+	std::printf("  PASS: ITLB-miss-on-L1I-hit & 604e 32 KB synonym-hit matrix (pc[2]=0/1, BE/LE) verified.\n");
+}
+
 int main(int argc, char** argv) {
 	Verilated::commandArgs(argc, argv);
 	FeHarness h;
@@ -1473,6 +1629,7 @@ int main(int argc, char** argv) {
 	test_vipt_l1i_synonyms_and_snoops(h);
 	test_le_branch_fold_itt_and_iabr(h);
 	test_directed_audit_regressions(h);
+	test_itlb_miss_l1i_hit_and_synonym_parity_matrix(h);
 
 	std::printf("\nALL PPC604 FRONT-END TESTS PASSED CLEANLY (%llu cycles).\n",
 	            (unsigned long long)h.cyc);
