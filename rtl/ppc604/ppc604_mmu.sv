@@ -184,7 +184,6 @@ module ppc604_mmu (
 	logic [7:0][31:0]      ibat_q;
 	logic [7:0][31:0]      dbat_q;
 	logic                  msr_ir_q, msr_dr_q, msr_pr_q, ear_en_q;
-	logic                  sr_wr_stale_i_q, sr_wr_stale_d_q;
 
 	always_ff @(posedge clk) begin
 		ibat_q   <= bat[7:0];
@@ -224,15 +223,15 @@ module ppc604_mmu (
 	logic                  w_tlbie_seen;
 	logic                  w_req_active;
 
-	// Completed walk fault latch
+	// Completed walk fault latch (only NOPAGE vs PROT cause bit needed!)
 	logic                  i_wfault_v;
 	logic [19:0]           i_wfault_vpn;
-	logic [31:0]           i_wfault_srr1;
+	logic                  i_wfault_prot_q;
 
 	logic                  d_wfault_v;
 	logic [19:0]           d_wfault_vpn;
 	logic                  d_wfault_store;
-	logic [31:0]           d_wfault_dsisr;
+	logic                  d_wfault_prot_q;
 
 	// Pending walk request registers
 	logic                  iw_pend_v;
@@ -250,7 +249,7 @@ module ppc604_mmu (
 	logic                  dw_pend_way;
 
 	// =========================================================================
-	// IF2 Instruction Translation: Parallel Per-Way Eval (4 LUT levels post-M10K)
+	// IF2 Instruction Translation: Parallel Per-Way Eval (<= 4 LUT levels post-M10K)
 	// =========================================================================
 	logic                  if2_key;
 	logic                  if2_ibat_hit;
@@ -260,13 +259,21 @@ module ppc604_mmu (
 	logic [10:0]           if2_bl_tmp;
 	logic                  if2_vsvp_tmp;
 	logic                  if2_tlb_hit0, if2_tlb_hit1;
+	logic                  if2_w0_pf,    if2_w1_pf;
+	logic                  if2_w0_nx,    if2_w1_nx;
 	logic                  if2_w0_fault, if2_w1_fault;
-	logic [31:0]           if2_w0_srr1,  if2_w1_srr1;
 	logic                  if2_lru_bit;
 	logic                  if2_victim_way;
 	logic                  if2_need_walk;
 	logic                  if2_wfault_match;
 	logic                  if2_use_tlb;
+	logic                  if2_act_c, if2_ibat_prot_c, if2_ibat_nx_c;
+	logic                  if2_pre_rpn_sel_c;
+	logic [19:0]           if2_pre_rpn_c;
+	logic [3:0]            if2_pre_wimg_c;
+	logic                  if2_pre_hit_c, if2_pre_miss_c, if2_pre_fault_c;
+	logic                  if2_pre_prot_c, if2_pre_nx_c, if2_pre_nopage_c;
+	(* keep = 1 *) logic   if2_srr1_prot_c, if2_srr1_nx_c;
 
 	always_comb begin
 		if2_key      = msr_pr_q ? if2_sr_q[29] : if2_sr_q[30];
@@ -292,10 +299,13 @@ module ppc604_mmu (
 		end
 
 		// Per-way permissions evaluated in parallel with 35-bit tag compare!
-		if2_w0_fault = prot_fault(if2_key, itlb_q0.pp, 1'b0) | itlb_q0.wimg[0];
-		if2_w0_srr1  = prot_fault(if2_key, itlb_q0.pp, 1'b0) ? X_PROT : X_NOEXEC;
-		if2_w1_fault = prot_fault(if2_key, itlb_q1.pp, 1'b0) | itlb_q1.wimg[0];
-		if2_w1_srr1  = prot_fault(if2_key, itlb_q1.pp, 1'b0) ? X_PROT : X_NOEXEC;
+		if2_w0_pf    = prot_fault(if2_key, itlb_q0.pp, 1'b0);
+		if2_w0_nx    = ~if2_w0_pf & itlb_q0.wimg[0];
+		if2_w0_fault = if2_w0_pf | itlb_q0.wimg[0];
+
+		if2_w1_pf    = prot_fault(if2_key, itlb_q1.pp, 1'b0);
+		if2_w1_nx    = ~if2_w1_pf & itlb_q1.wimg[0];
+		if2_w1_fault = if2_w1_pf | itlb_q1.wimg[0];
 
 		if2_tlb_hit0 = ~if2_coll_q & itlb_q0.valid &
 		               (itlb_q0.vsid == if2_sr_q[23:0]) &
@@ -310,66 +320,47 @@ module ppc604_mmu (
 		else if (~itlb_q1.valid) if2_victim_way = 1'b1;
 		else                     if2_victim_way = if2_lru_bit;
 
-		if2_wfault_match = i_wfault_v & (i_wfault_vpn == if2_vpn_q);
-		if2_use_tlb      = if2_req_q & ~sweep_active & msr_ir_q & ~if2_ibat_hit &
-		                   ~if2_sr_q[31] & ~if2_sr_q[28] & ~if2_wfault_match & ~if2_coll_q;
+		// Pre-TLB FF-only decode (resolves before M10K readout arrives, leaving 1 LUT6 post-hit!)
+		if2_act_c         = if2_req_q & ~sweep_active;
+		if2_wfault_match  = i_wfault_v & (i_wfault_vpn == if2_vpn_q);
+		if2_use_tlb       = if2_act_c & msr_ir_q & ~if2_ibat_hit &
+		                    ~if2_sr_q[31] & ~if2_sr_q[28] & ~if2_wfault_match & ~if2_coll_q;
+		if2_ibat_prot_c   = (if2_ibat_pp == 2'b00);
+		if2_ibat_nx_c     = ~if2_ibat_prot_c & if2_ibat_wimg[0];
+		if2_pre_rpn_sel_c = ~msr_ir_q | if2_ibat_hit;
+		if2_pre_rpn_c     = ~msr_ir_q ? if2_vpn_q : if2_ibat_rpn;
+		if2_pre_wimg_c    = ~msr_ir_q ? 4'b0011   : if2_ibat_wimg;
 
-		if (~msr_ir_q)          if2_rpn = if2_vpn_q;
-		else if (if2_ibat_hit)  if2_rpn = if2_ibat_rpn;
-		else if (if2_tlb_hit1)  if2_rpn = itlb_q1.rpn;
-		else                    if2_rpn = itlb_q0.rpn;
+		if2_pre_hit_c    = if2_act_c & (~msr_ir_q | (if2_ibat_hit & ~if2_ibat_prot_c & ~if2_ibat_wimg[0]));
+		if2_pre_miss_c   = if2_act_c & msr_ir_q & ~if2_ibat_hit & ~if2_sr_q[31] & ~if2_sr_q[28] &
+		                   ~if2_wfault_match & if2_coll_q;
+		if2_pre_prot_c   = if2_act_c & msr_ir_q &
+		                   (if2_ibat_hit ? if2_ibat_prot_c
+		                                 : (~(if2_sr_q[31] | if2_sr_q[28]) & if2_wfault_match & i_wfault_prot_q));
+		if2_pre_nx_c     = if2_act_c & msr_ir_q &
+		                   (if2_ibat_hit ? if2_ibat_nx_c : (if2_sr_q[31] | if2_sr_q[28]));
+		if2_pre_nopage_c = if2_act_c & msr_ir_q & ~if2_ibat_hit & ~if2_sr_q[31] & ~if2_sr_q[28] &
+		                   if2_wfault_match & ~i_wfault_prot_q;
+		if2_pre_fault_c  = if2_pre_prot_c | if2_pre_nx_c | if2_pre_nopage_c;
 
-		if (~msr_ir_q)          if2_wimg = 4'b0011;
-		else if (if2_ibat_hit)  if2_wimg = if2_ibat_wimg;
-		else if (if2_tlb_hit1)  if2_wimg = itlb_q1.wimg;
-		else                    if2_wimg = itlb_q0.wimg;
-
-		if2_valid     = if2_req_q & ~sweep_active &
+		if2_rpn       = if2_pre_rpn_sel_c ? if2_pre_rpn_c  : (if2_tlb_hit1 ? itlb_q1.rpn  : itlb_q0.rpn);
+		if2_wimg      = if2_pre_rpn_sel_c ? if2_pre_wimg_c : (if2_tlb_hit1 ? itlb_q1.wimg : itlb_q0.wimg);
+		if2_valid     = if2_act_c &
 		                (~msr_ir_q | if2_ibat_hit | if2_sr_q[31] | if2_sr_q[28] | if2_wfault_match | ~if2_coll_q);
-		if2_hit       = 1'b0;
-		if2_miss      = 1'b0;
-		if2_fault     = 1'b0;
-		if2_srr1      = 32'd0;
-		if2_need_walk = 1'b0;
+		if2_hit       = if2_pre_hit_c   | (if2_use_tlb & (if2_tlb_hit0 ? ~if2_w0_fault : (if2_tlb_hit1 & ~if2_w1_fault)));
+		if2_fault     = if2_pre_fault_c | (if2_use_tlb & (if2_tlb_hit0 ?  if2_w0_fault : (if2_tlb_hit1 &  if2_w1_fault)));
+		if2_miss      = if2_pre_miss_c  | (if2_use_tlb & ~if2_tlb_hit0 & ~if2_tlb_hit1);
+		if2_need_walk = if2_use_tlb & ~if2_tlb_hit0 & ~if2_tlb_hit1;
 
-		if (if2_req_q & ~sweep_active) begin
-			if (~msr_ir_q) begin
-				if2_hit = 1'b1;
-			end else if (if2_ibat_hit) begin
-				if (if2_ibat_pp == 2'b00) begin
-					if2_fault = 1'b1;
-					if2_srr1  = X_PROT;
-				end else if (if2_ibat_wimg[0]) begin
-					if2_fault = 1'b1;
-					if2_srr1  = X_NOEXEC;
-				end else begin
-					if2_hit = 1'b1;
-				end
-			end else if (if2_sr_q[31] | if2_sr_q[28]) begin
-				if2_fault = 1'b1;
-				if2_srr1  = X_NOEXEC;
-			end else if (if2_wfault_match) begin
-				if2_fault = 1'b1;
-				if2_srr1  = i_wfault_srr1;
-			end else if (if2_coll_q) begin
-				if2_miss = 1'b1;
-			end else if (if2_tlb_hit0) begin
-				if2_hit   = ~if2_w0_fault;
-				if2_fault =  if2_w0_fault;
-				if2_srr1  =  if2_w0_fault ? if2_w0_srr1 : 32'd0;
-			end else if (if2_tlb_hit1) begin
-				if2_hit   = ~if2_w1_fault;
-				if2_fault =  if2_w1_fault;
-				if2_srr1  =  if2_w1_fault ? if2_w1_srr1 : 32'd0;
-			end else begin
-				if2_miss      = 1'b1;
-				if2_need_walk = 1'b1;
-			end
-		end
+		if2_srr1_prot_c = if2_pre_prot_c | (if2_use_tlb & (if2_tlb_hit0 ? if2_w0_pf : (if2_tlb_hit1 & if2_w1_pf)));
+		if2_srr1_nx_c   = if2_pre_nx_c   | (if2_use_tlb & (if2_tlb_hit0 ? if2_w0_nx : (if2_tlb_hit1 & if2_w1_nx)));
+		if2_srr1        = (if2_pre_nopage_c ? X_NOPAGE : 32'd0) |
+		                  (if2_srr1_nx_c    ? X_NOEXEC : 32'd0) |
+		                  (if2_srr1_prot_c  ? X_PROT   : 32'd0);
 	end
 
 	// =========================================================================
-	// D1 Data Translation: Parallel Per-Way Eval (4 LUT levels post-M10K)
+	// D1 Data Translation: Parallel Per-Way Eval (<= 4 LUT levels post-M10K)
 	// =========================================================================
 	logic                  d1_key;
 	logic                  d1_dbat_hit;
@@ -382,16 +373,24 @@ module ppc604_mmu (
 	logic                  d1_w0_pf,    d1_w1_pf;
 	logic                  d1_w0_align, d1_w1_align;
 	logic                  d1_w0_cwalk, d1_w1_cwalk;
+	logic                  d1_w0_hit_ok, d1_w1_hit_ok;
 	logic                  d1_lru_bit;
+	logic                  d1_miss_way_c;
 	logic                  d1_target_way;
 	logic                  d1_need_walk;
 	logic                  d1_wfault_match;
 	logic                  d1_use_tlb;
-	logic [31:0]           d1_store_mask;
+	logic                  d1_act_c, d1_ext_err_c, d1_dbat_pf_c, d1_dbat_al_c;
+	logic                  d1_pre_rpn_sel_c;
+	logic [19:0]           d1_pre_rpn_c;
+	logic [3:0]            d1_pre_wimg_c;
+	logic                  d1_tlb_nohint_c, d1_tlb_st_gate_c;
+	logic                  d1_pre_hit_c, d1_pre_miss_c, d1_pre_dsi_c, d1_pre_dsi_st_c, d1_pre_align_c;
+	logic                  d1_pre_prot_c, d1_pre_nopage_c, d1_pre_direct_c, d1_pre_t1op_c, d1_pre_ecx_c;
+	(* keep = 1 *) logic   d1_dsisr_prot_c, d1_dsisr_store_c;
 
 	always_comb begin
 		d1_key        = msr_pr_q ? d1_sr_q[29] : d1_sr_q[30];
-		d1_store_mask = d1_store_q ? X_STORE : 32'd0;
 		d1_bl_tmp     = 11'd0;
 		d1_vsvp_tmp   = 1'b0;
 
@@ -414,13 +413,15 @@ module ppc604_mmu (
 		end
 
 		// Per-way permissions & C-bit evaluated in parallel with 35-bit tag compare!
-		d1_w0_pf    = prot_fault(d1_key, dtlb_q0.pp, d1_store_q);
-		d1_w0_align = ~d1_w0_pf & d1_dcbz_q & (dtlb_q0.wimg[3] | dtlb_q0.wimg[2]);
-		d1_w0_cwalk = ~d1_w0_pf & ~d1_w0_align & d1_store_q & ~dtlb_q0.c;
+		d1_w0_pf     = prot_fault(d1_key, dtlb_q0.pp, d1_store_q);
+		d1_w0_align  = ~d1_w0_pf & d1_dcbz_q & (dtlb_q0.wimg[3] | dtlb_q0.wimg[2]);
+		d1_w0_cwalk  = ~d1_w0_pf & ~d1_w0_align & d1_store_q & ~dtlb_q0.c;
+		d1_w0_hit_ok = ~d1_w0_pf & ~d1_w0_align & ~(d1_store_q & ~dtlb_q0.c);
 
-		d1_w1_pf    = prot_fault(d1_key, dtlb_q1.pp, d1_store_q);
-		d1_w1_align = ~d1_w1_pf & d1_dcbz_q & (dtlb_q1.wimg[3] | dtlb_q1.wimg[2]);
-		d1_w1_cwalk = ~d1_w1_pf & ~d1_w1_align & d1_store_q & ~dtlb_q1.c;
+		d1_w1_pf     = prot_fault(d1_key, dtlb_q1.pp, d1_store_q);
+		d1_w1_align  = ~d1_w1_pf & d1_dcbz_q & (dtlb_q1.wimg[3] | dtlb_q1.wimg[2]);
+		d1_w1_cwalk  = ~d1_w1_pf & ~d1_w1_align & d1_store_q & ~dtlb_q1.c;
+		d1_w1_hit_ok = ~d1_w1_pf & ~d1_w1_align & ~(d1_store_q & ~dtlb_q1.c);
 
 		d1_tlb_hit0 = ~d1_coll_q & dtlb_q0.valid &
 		              (dtlb_q0.vsid == d1_sr_q[23:0]) &
@@ -429,113 +430,104 @@ module ppc604_mmu (
 		              (dtlb_q1.vsid == d1_sr_q[23:0]) &
 		              (dtlb_q1.tag  == d1_vpn_q[15:6]);
 
-		d1_lru_bit = (d_lru_we_q & (d_lru_idx_q == d1_vpn_q[5:0]))
-		             ? d_lru_val_q : dtlb_lru[d1_vpn_q[5:0]];
-		if (d1_tlb_hit0)          d1_target_way = 1'b0;
-		else if (d1_tlb_hit1)     d1_target_way = 1'b1;
-		else if (~dtlb_q0.valid)  d1_target_way = 1'b0;
-		else if (~dtlb_q1.valid)  d1_target_way = 1'b1;
-		else                      d1_target_way = d1_lru_bit;
+		d1_lru_bit    = (d_lru_we_q & (d_lru_idx_q == d1_vpn_q[5:0]))
+		                ? d_lru_val_q : dtlb_lru[d1_vpn_q[5:0]];
+		d1_miss_way_c = ~dtlb_q0.valid ? 1'b0 : (~dtlb_q1.valid ? 1'b1 : d1_lru_bit);
+		d1_target_way = ~d1_tlb_hit0 & (d1_tlb_hit1 | d1_miss_way_c);
 
-		d1_wfault_match = d_wfault_v & (d_wfault_vpn == d1_vpn_q) &
-		                  (d_wfault_store == d1_store_q);
-		d1_use_tlb      = d1_req_q & ~sweep_active & ~(d1_ext_q & ~ear_en_q) &
-		                  msr_dr_q & ~d1_dbat_hit & ~d1_sr_q[31] & ~d1_wfault_match & ~d1_coll_q;
+		// Pre-TLB FF-only decode (resolves before M10K readout arrives, leaving 1 LUT6 post-hit!)
+		d1_act_c          = d1_req_q & ~sweep_active;
+		d1_ext_err_c      = d1_ext_q & ~ear_en_q;
+		d1_wfault_match   = d_wfault_v & (d_wfault_vpn == d1_vpn_q) &
+		                    (d_wfault_store == d1_store_q);
+		d1_use_tlb        = d1_act_c & ~d1_ext_err_c &
+		                    msr_dr_q & ~d1_dbat_hit & ~d1_sr_q[31] & ~d1_wfault_match & ~d1_coll_q;
+		d1_tlb_nohint_c   = d1_use_tlb & ~d1_hint_q;
+		d1_tlb_st_gate_c  = d1_tlb_nohint_c & d1_store_q;
+		d1_dbat_pf_c      = (d1_dbat_pp == 2'b00) | (d1_store_q & (d1_dbat_pp != 2'b10));
+		d1_dbat_al_c      = ~d1_dbat_pf_c & d1_dcbz_q & (d1_dbat_wimg[3] | d1_dbat_wimg[2]);
 
-		if (~msr_dr_q)         d1_rpn = d1_vpn_q;
-		else if (d1_dbat_hit)  d1_rpn = d1_dbat_rpn;
-		else if (d1_sr_q[31])  d1_rpn = {d1_sr_q[3:0], d1_vpn_q[15:0]};
-		else if (d1_tlb_hit1)  d1_rpn = dtlb_q1.rpn;
-		else                   d1_rpn = dtlb_q0.rpn;
+		d1_pre_rpn_sel_c  = ~msr_dr_q | d1_dbat_hit | d1_sr_q[31];
+		d1_pre_rpn_c      = ~msr_dr_q    ? d1_vpn_q :
+		                    d1_dbat_hit  ? d1_dbat_rpn :
+		                                   {d1_sr_q[3:0], d1_vpn_q[15:0]};
+		d1_pre_wimg_c     = ~msr_dr_q    ? 4'b0011 :
+		                    d1_dbat_hit  ? d1_dbat_wimg :
+		                                   4'b1111;
 
-		if (~msr_dr_q)         d1_wimg = 4'b0011;
-		else if (d1_dbat_hit)  d1_wimg = d1_dbat_wimg;
-		else if (d1_sr_q[31])  d1_wimg = 4'b1111;
-		else if (d1_tlb_hit1)  d1_wimg = dtlb_q1.wimg;
-		else                   d1_wimg = dtlb_q0.wimg;
+		d1_pre_hit_c      = 1'b0;
+		d1_pre_miss_c     = 1'b0;
+		d1_pre_dsi_c      = 1'b0;
+		d1_pre_align_c    = 1'b0;
+		d1_pre_prot_c     = 1'b0;
+		d1_pre_nopage_c   = 1'b0;
+		d1_pre_direct_c   = 1'b0;
+		d1_pre_t1op_c     = 1'b0;
+		d1_pre_ecx_c      = 1'b0;
 
-		d1_valid       = d1_req_q & ~sweep_active &
-		                 ((d1_ext_q & ~ear_en_q) | ~msr_dr_q | d1_dbat_hit | d1_sr_q[31] | d1_wfault_match | ~d1_coll_q);
-		d1_hit         = 1'b0;
-		d1_miss        = 1'b0;
-		d1_dsi_fault   = 1'b0;
-		d1_align_fault = 1'b0;
-		d1_dsisr       = 32'd0;
-		d1_need_walk   = 1'b0;
-
-		if (d1_req_q & ~sweep_active) begin
-			if (d1_ext_q & ~ear_en_q) begin
-				d1_dsi_fault = 1'b1;
+		if (d1_act_c) begin
+			if (d1_ext_err_c) begin
+				d1_pre_dsi_c = 1'b1;
 				if (msr_dr_q & ~d1_dbat_hit & d1_sr_q[31])
-					d1_dsisr = X_T1_OP | d1_store_mask;
+					d1_pre_t1op_c = 1'b1;
 				else
-					d1_dsisr = X_ECX | d1_store_mask;
+					d1_pre_ecx_c  = 1'b1;
 			end else if (~msr_dr_q) begin
-				d1_hit = 1'b1;
+				d1_pre_hit_c = 1'b1;
 			end else if (d1_dbat_hit) begin
-				if ((d1_dbat_pp == 2'b00) | (d1_store_q & (d1_dbat_pp != 2'b10))) begin
+				if (d1_dbat_pf_c) begin
 					if (~d1_hint_q) begin
-						d1_dsi_fault = 1'b1;
-						d1_dsisr     = X_PROT | d1_store_mask;
+						d1_pre_dsi_c  = 1'b1;
+						d1_pre_prot_c = 1'b1;
 					end
-				end else if (d1_dcbz_q & (d1_dbat_wimg[3] | d1_dbat_wimg[2])) begin
-					d1_align_fault = 1'b1;
+				end else if (d1_dbat_al_c) begin
+					d1_pre_align_c = 1'b1;
 				end else begin
-					d1_hit = 1'b1;
+					d1_pre_hit_c = 1'b1;
 				end
 			end else if (d1_sr_q[31]) begin
 				if (d1_resv_q | d1_ext_q) begin
-					d1_dsi_fault = 1'b1;
-					d1_dsisr     = X_T1_OP | d1_store_mask;
+					d1_pre_dsi_c  = 1'b1;
+					d1_pre_t1op_c = 1'b1;
 				end else if (d1_sr_q[28:20] == 9'h07F) begin
 					if (d1_dcbz_q)
-						d1_align_fault = 1'b1;
+						d1_pre_align_c = 1'b1;
 					else if (~d1_hint_q)
-						d1_hit = 1'b1;
+						d1_pre_hit_c = 1'b1;
 				end else if (~d1_hint_q) begin
-					d1_dsi_fault = 1'b1;
-					d1_dsisr     = X_DIRECT | d1_store_mask;
+					d1_pre_dsi_c    = 1'b1;
+					d1_pre_direct_c = 1'b1;
 				end
 			end else if (d1_wfault_match) begin
 				if (~d1_hint_q) begin
-					d1_dsi_fault = 1'b1;
-					d1_dsisr     = d_wfault_dsisr;
+					d1_pre_dsi_c    = 1'b1;
+					d1_pre_prot_c   =  d_wfault_prot_q;
+					d1_pre_nopage_c = ~d_wfault_prot_q;
 				end
 			end else if (d1_coll_q) begin
-				d1_miss = ~d1_hint_q;
-			end else if (d1_tlb_hit0) begin
-				if (d1_w0_pf) begin
-					if (~d1_hint_q) begin
-						d1_dsi_fault = 1'b1;
-						d1_dsisr     = X_PROT | d1_store_mask;
-					end
-				end else if (d1_w0_align) begin
-					d1_align_fault = 1'b1;
-				end else if (d1_w0_cwalk) begin
-					d1_miss      = ~d1_hint_q;
-					d1_need_walk = ~d1_hint_q;
-				end else begin
-					d1_hit = 1'b1;
-				end
-			end else if (d1_tlb_hit1) begin
-				if (d1_w1_pf) begin
-					if (~d1_hint_q) begin
-						d1_dsi_fault = 1'b1;
-						d1_dsisr     = X_PROT | d1_store_mask;
-					end
-				end else if (d1_w1_align) begin
-					d1_align_fault = 1'b1;
-				end else if (d1_w1_cwalk) begin
-					d1_miss      = ~d1_hint_q;
-					d1_need_walk = ~d1_hint_q;
-				end else begin
-					d1_hit = 1'b1;
-				end
-			end else begin
-				d1_miss      = ~d1_hint_q;
-				d1_need_walk = ~d1_hint_q;
+				d1_pre_miss_c = ~d1_hint_q;
 			end
 		end
+		d1_pre_dsi_st_c = d1_pre_dsi_c & d1_store_q;
+
+		d1_rpn         = d1_pre_rpn_sel_c ? d1_pre_rpn_c  : (d1_tlb_hit1 ? dtlb_q1.rpn  : dtlb_q0.rpn);
+		d1_wimg        = d1_pre_rpn_sel_c ? d1_pre_wimg_c : (d1_tlb_hit1 ? dtlb_q1.wimg : dtlb_q0.wimg);
+		d1_valid       = d1_act_c &
+		                 (d1_ext_err_c | ~msr_dr_q | d1_dbat_hit | d1_sr_q[31] | d1_wfault_match | ~d1_coll_q);
+		d1_hit         = d1_pre_hit_c   | (d1_use_tlb      & (d1_tlb_hit0 ? d1_w0_hit_ok : (d1_tlb_hit1 & d1_w1_hit_ok)));
+		d1_dsi_fault   = d1_pre_dsi_c   | (d1_tlb_nohint_c & (d1_tlb_hit0 ? d1_w0_pf     : (d1_tlb_hit1 & d1_w1_pf)));
+		d1_align_fault = d1_pre_align_c | (d1_use_tlb      & (d1_tlb_hit0 ? d1_w0_align  : (d1_tlb_hit1 & d1_w1_align)));
+		d1_need_walk   = d1_tlb_nohint_c & (d1_tlb_hit0 ? d1_w0_cwalk : (d1_tlb_hit1 ? d1_w1_cwalk : 1'b1));
+		d1_miss        = d1_pre_miss_c | d1_need_walk;
+
+		d1_dsisr_prot_c  = d1_pre_prot_c   | (d1_tlb_nohint_c  & (d1_tlb_hit0 ? d1_w0_pf : (d1_tlb_hit1 & d1_w1_pf)));
+		d1_dsisr_store_c = d1_pre_dsi_st_c | (d1_tlb_st_gate_c & (d1_tlb_hit0 ? d1_w0_pf : (d1_tlb_hit1 & d1_w1_pf)));
+		d1_dsisr         = (d1_pre_direct_c ? X_DIRECT : 32'd0) |
+		                   (d1_pre_nopage_c ? X_NOPAGE : 32'd0) |
+		                   (d1_dsisr_prot_c ? X_PROT   : 32'd0) |
+		                   (d1_pre_t1op_c   ? X_T1_OP  : 32'd0) |
+		                   (d1_dsisr_store_c? X_STORE  : 32'd0) |
+		                   (d1_pre_ecx_c    ? X_ECX    : 32'd0);
 	end
 
 	// =========================================================================
@@ -616,71 +608,164 @@ module ppc604_mmu (
 	assign pmu_dtlb_miss = start_d_walk;
 	assign pmu_itlb_miss = start_i_walk;
 
+	// Reset-free datapath, LRU vector, pending-walk payload & walker working registers
+	always_ff @(posedge clk) begin
+		if (~if_flush) begin
+			if2_vpn_q <= if1_ea[31:12];
+			if2_sr_q  <= sr[if1_ea[31:28]];
+		end
+		if (~d_flush) begin
+			d1_vpn_q   <= ex_d1_ea[31:12];
+			d1_sr_q    <= sr[ex_d1_ea[31:28]];
+			d1_store_q <= ex_d1_store;
+			d1_dcbz_q  <= ex_d1_is_dcbz;
+			d1_hint_q  <= ex_d1_is_hint;
+			d1_resv_q  <= ex_d1_is_resv;
+			d1_ext_q   <= ex_d1_is_ext;
+		end
+
+		i_lru_idx_q <= if2_vpn_q[5:0];
+		i_lru_val_q <= if2_tlb_hit0;
+		d_lru_idx_q <= d1_vpn_q[5:0];
+		d_lru_val_q <= d1_tlb_hit0;
+
+		if (i_lru_we_q)
+			itlb_lru[i_lru_idx_q] <= i_lru_val_q;
+		if (d_lru_we_q)
+			dtlb_lru[d_lru_idx_q] <= d_lru_val_q;
+		if (w_install_ok) begin
+			if (w_is_iside)
+				itlb_lru[w_vpn[5:0]] <= ~w_way;
+			else
+				dtlb_lru[w_vpn[5:0]] <= ~w_way;
+		end
+
+		// Unconditional capture while pending latch is free severs M10K->need_walk from 90 payload FFs!
+		if (~iw_pend_v) begin
+			iw_pend_vpn  <= if2_vpn_q;
+			iw_pend_vsid <= if2_sr_q[23:0];
+			iw_pend_key  <= if2_key;
+			iw_pend_way  <= if2_victim_way;
+		end
+
+		if (~dw_pend_v) begin
+			dw_pend_vpn   <= d1_vpn_q;
+			dw_pend_vsid  <= d1_sr_q[23:0];
+			dw_pend_key   <= d1_key;
+			dw_pend_store <= d1_store_q;
+			dw_pend_dcbz  <= d1_dcbz_q;
+			dw_pend_way   <= d1_target_way;
+		end
+
+		if (tlbie_req)
+			w_tlbie_seen <= 1'b1;
+		if ((w_state != W_IDLE) & ((w_is_iside & if_flush) | (~w_is_iside & d_flush)))
+			w_abort <= 1'b1;
+
+		case (w_state)
+			W_IDLE: begin
+				if (start_d_walk) begin
+					w_is_iside   <= 1'b0;
+					w_vpn        <= dw_pend_vpn;
+					w_vsid       <= dw_pend_vsid;
+					w_key        <= dw_pend_key;
+					w_store      <= dw_pend_store;
+					w_dcbz       <= dw_pend_dcbz;
+					w_way        <= dw_pend_way;
+					w_h          <= 1'b0;
+					w_pte_idx    <= 3'd0;
+					w_found      <= 1'b0;
+					w_pfault     <= 1'b0;
+					w_abort      <= 1'b0;
+					w_need_r     <= 1'b0;
+					w_need_c     <= 1'b0;
+					w_c_set      <= 1'b0;
+					w_tlbie_seen <= 1'b0;
+				end else if (start_i_walk) begin
+					w_is_iside   <= 1'b1;
+					w_vpn        <= iw_pend_vpn;
+					w_vsid       <= iw_pend_vsid;
+					w_key        <= iw_pend_key;
+					w_store      <= 1'b0;
+					w_dcbz       <= 1'b0;
+					w_way        <= iw_pend_way;
+					w_h          <= 1'b0;
+					w_pte_idx    <= 3'd0;
+					w_found      <= 1'b0;
+					w_pfault     <= 1'b0;
+					w_abort      <= 1'b0;
+					w_need_r     <= 1'b0;
+					w_need_c     <= 1'b0;
+					w_c_set      <= 1'b0;
+					w_tlbie_seen <= 1'b0;
+				end
+			end
+
+			W_RD0: begin
+				if (ptw_ack) begin
+					if (w_abort | (w_is_iside & if_flush) | (~w_is_iside & d_flush)) begin
+						w_abort <= 1'b1;
+					end else if (ptw_rdata != w_match) begin
+						if (w_pte_idx != 3'd7) begin
+							w_pte_idx <= w_pte_idx + 3'd1;
+						end else if (~w_h) begin
+							w_h       <= 1'b1;
+							w_pte_idx <= 3'd0;
+						end
+					end
+				end
+			end
+
+			W_RD1: begin
+				if (ptw_ack) begin
+					w_pte_w1 <= ptw_rdata;
+					w_found  <= 1'b1;
+					if (w_abort | (w_is_iside & if_flush) | (~w_is_iside & d_flush)) begin
+						w_abort <= 1'b1;
+					end else if (prot_fault(w_key, ptw_rdata[1:0], w_store)) begin
+						w_pfault <= 1'b1;
+					end else begin
+						w_c_set  <= w_store & ~(w_dcbz & (ptw_rdata[6] | ptw_rdata[5]));
+						w_need_r <= ~ptw_rdata[8];
+						w_need_c <= w_store & ~(w_dcbz & (ptw_rdata[6] | ptw_rdata[5])) & ~ptw_rdata[7];
+					end
+				end
+			end
+
+			W_DONE: begin
+				if (~w_abort & ~w_tlbie_seen & ~tlbie_req) begin
+					if (w_is_iside & ~if_flush & (~w_found | w_pfault)) begin
+						i_wfault_vpn    <= w_vpn;
+						i_wfault_prot_q <= w_found;
+					end else if (~w_is_iside & ~d_flush & (~w_found | w_pfault)) begin
+						d_wfault_vpn    <= w_vpn;
+						d_wfault_store  <= w_store;
+						d_wfault_prot_q <= w_found;
+					end
+				end
+			end
+
+			default: ;
+		endcase
+	end
+
+	// Minimal reset-gated control registers (valid/state/enable bits only)
 	always_ff @(posedge clk) begin
 		if (reset) begin
-			sweep_active    <= 1'b1;
-			sweep_idx       <= '0;
-			if2_req_q       <= 1'b0;
-			if2_vpn_q       <= 20'd0;
-			if2_sr_q        <= 32'd0;
-			if2_coll_q      <= 1'b0;
-			d1_req_q        <= 1'b0;
-			d1_vpn_q        <= 20'd0;
-			d1_sr_q         <= 32'd0;
-			d1_store_q      <= 1'b0;
-			d1_dcbz_q       <= 1'b0;
-			d1_hint_q       <= 1'b0;
-			d1_resv_q       <= 1'b0;
-			d1_ext_q        <= 1'b0;
-			d1_coll_q       <= 1'b0;
-			itlb_lru        <= '0;
-			dtlb_lru        <= '0;
-			i_lru_we_q      <= 1'b0;
-			i_lru_idx_q     <= '0;
-			i_lru_val_q     <= 1'b0;
-			d_lru_we_q      <= 1'b0;
-			d_lru_idx_q     <= '0;
-			d_lru_val_q     <= 1'b0;
-			sr_wr_stale_i_q <= 1'b0;
-			sr_wr_stale_d_q <= 1'b0;
-			w_state         <= W_IDLE;
-			w_is_iside      <= 1'b0;
-			w_vpn           <= 20'd0;
-			w_vsid          <= 24'd0;
-			w_key           <= 1'b0;
-			w_store         <= 1'b0;
-			w_dcbz          <= 1'b0;
-			w_way           <= 1'b0;
-			w_h             <= 1'b0;
-			w_pte_idx       <= 3'd0;
-			w_pte_w1        <= 32'd0;
-			w_found         <= 1'b0;
-			w_pfault        <= 1'b0;
-			w_abort         <= 1'b0;
-			w_need_r        <= 1'b0;
-			w_need_c        <= 1'b0;
-			w_c_set         <= 1'b0;
-			w_tlbie_seen    <= 1'b0;
-			w_req_active    <= 1'b0;
-			iw_pend_v       <= 1'b0;
-			iw_pend_vpn     <= 20'd0;
-			iw_pend_vsid    <= 24'd0;
-			iw_pend_key     <= 1'b0;
-			iw_pend_way     <= 1'b0;
-			dw_pend_v       <= 1'b0;
-			dw_pend_vpn     <= 20'd0;
-			dw_pend_vsid    <= 24'd0;
-			dw_pend_key     <= 1'b0;
-			dw_pend_store   <= 1'b0;
-			dw_pend_dcbz    <= 1'b0;
-			dw_pend_way     <= 1'b0;
-			i_wfault_v      <= 1'b0;
-			i_wfault_vpn    <= 20'd0;
-			i_wfault_srr1   <= 32'd0;
-			d_wfault_v      <= 1'b0;
-			d_wfault_vpn    <= 20'd0;
-			d_wfault_store  <= 1'b0;
-			d_wfault_dsisr  <= 32'd0;
+			sweep_active <= 1'b1;
+			sweep_idx    <= '0;
+			if2_req_q    <= 1'b0;
+			if2_coll_q   <= 1'b0;
+			d1_req_q     <= 1'b0;
+			d1_coll_q    <= 1'b0;
+			i_lru_we_q   <= 1'b0;
+			d_lru_we_q   <= 1'b0;
+			w_state      <= W_IDLE;
+			w_req_active <= 1'b0;
+			iw_pend_v    <= 1'b0;
+			dw_pend_v    <= 1'b0;
+			i_wfault_v   <= 1'b0;
+			d_wfault_v   <= 1'b0;
 		end else begin
 			if (sweep_active) begin
 				if (sweep_idx == TLB_IDXW'(TLB_SETS - 1))
@@ -689,154 +774,63 @@ module ppc604_mmu (
 					sweep_idx <= sweep_idx + 1'd1;
 			end
 
-			// IF1 -> IF2 synchronous register stage
 			if (if_flush) begin
 				if2_req_q  <= 1'b0;
 				if2_coll_q <= 1'b0;
 			end else begin
 				if2_req_q  <= if1_req;
-				if2_vpn_q  <= if1_ea[31:12];
-				if2_sr_q   <= sr[if1_ea[31:28]];
 				if2_coll_q <= (itlb_we0 | itlb_we1) & (itlb_waddr == itlb_raddr);
 			end
 
-			// EX -> D1 synchronous register stage
 			if (d_flush) begin
 				d1_req_q  <= 1'b0;
 				d1_coll_q <= 1'b0;
 			end else begin
-				d1_req_q   <= ex_d1_req;
-				d1_vpn_q   <= ex_d1_ea[31:12];
-				d1_sr_q    <= sr[ex_d1_ea[31:28]];
-				d1_store_q <= ex_d1_store;
-				d1_dcbz_q  <= ex_d1_is_dcbz;
-				d1_hint_q  <= ex_d1_is_hint;
-				d1_resv_q  <= ex_d1_is_resv;
-				d1_ext_q   <= ex_d1_is_ext;
-				d1_coll_q  <= (dtlb_we0 | dtlb_we1) & (dtlb_waddr == dtlb_raddr);
+				d1_req_q  <= ex_d1_req;
+				d1_coll_q <= (dtlb_we0 | dtlb_we1) & (dtlb_waddr == dtlb_raddr);
 			end
 
-			// 1-cycle registered LRU update pipeline (pure FF -> 64-bit LRU vector)
-			i_lru_we_q  <= if2_use_tlb & ((if2_tlb_hit0 & ~if2_w0_fault) | (if2_tlb_hit1 & ~if2_w1_fault));
-			i_lru_idx_q <= if2_vpn_q[5:0];
-			i_lru_val_q <= if2_tlb_hit0;
+			i_lru_we_q <= if2_use_tlb & ((if2_tlb_hit0 & ~if2_w0_fault) | (if2_tlb_hit1 & ~if2_w1_fault));
+			d_lru_we_q <= d1_use_tlb & ((d1_tlb_hit0 & ~d1_w0_pf & ~d1_w0_align & ~d1_w0_cwalk) |
+			                            (d1_tlb_hit1 & ~d1_w1_pf & ~d1_w1_align & ~d1_w1_cwalk));
 
-			d_lru_we_q  <= d1_use_tlb & ((d1_tlb_hit0 & ~d1_w0_pf & ~d1_w0_align & ~d1_w0_cwalk) |
-			                             (d1_tlb_hit1 & ~d1_w1_pf & ~d1_w1_align & ~d1_w1_cwalk));
-			d_lru_idx_q <= d1_vpn_q[5:0];
-			d_lru_val_q <= d1_tlb_hit0;
-
-			if (i_lru_we_q)
-				itlb_lru[i_lru_idx_q] <= i_lru_val_q;
-			if (d_lru_we_q)
-				dtlb_lru[d_lru_idx_q] <= d_lru_val_q;
-			if (w_install_ok) begin
-				if (w_is_iside)
-					itlb_lru[w_vpn[5:0]] <= ~w_way;
-				else
-					dtlb_lru[w_vpn[5:0]] <= ~w_way;
-			end
-
-			// Clear walk-fault latches once consumed, flushed, or invalidated
 			if (if_flush | tlbie_req | (if2_req_q & if2_wfault_match))
 				i_wfault_v <= 1'b0;
 			if (d_flush | tlbie_req | (d1_req_q & d1_wfault_match))
 				d_wfault_v <= 1'b0;
 
-			// Capture pending walk requests from IF2 and D1
-			if (if_flush | tlbie_req) begin
-				iw_pend_v <= 1'b0;
-			end else if (start_i_walk) begin
+			if (if_flush | tlbie_req | start_i_walk) begin
 				iw_pend_v <= 1'b0;
 			end else if (if2_need_walk & ~iw_pend_v &
 			             ~((w_state != W_IDLE) & w_is_iside & (w_vpn == if2_vpn_q))) begin
-				iw_pend_v    <= 1'b1;
-				iw_pend_vpn  <= if2_vpn_q;
-				iw_pend_vsid <= if2_sr_q[23:0];
-				iw_pend_key  <= if2_key;
-				iw_pend_way  <= if2_victim_way;
+				iw_pend_v <= 1'b1;
 			end
 
-			if (d_flush | tlbie_req) begin
-				dw_pend_v <= 1'b0;
-			end else if (start_d_walk) begin
+			if (d_flush | tlbie_req | start_d_walk) begin
 				dw_pend_v <= 1'b0;
 			end else if (d1_need_walk & ~dw_pend_v &
 			             ~((w_state != W_IDLE) & ~w_is_iside & (w_vpn == d1_vpn_q))) begin
-				dw_pend_v     <= 1'b1;
-				dw_pend_vpn   <= d1_vpn_q;
-				dw_pend_vsid  <= d1_sr_q[23:0];
-				dw_pend_key   <= d1_key;
-				dw_pend_store <= d1_store_q;
-				dw_pend_dcbz  <= d1_dcbz_q;
-				dw_pend_way   <= d1_target_way;
+				dw_pend_v <= 1'b1;
 			end
 
-			if (tlbie_req)
-				w_tlbie_seen <= 1'b1;
-			if ((w_state != W_IDLE) & ((w_is_iside & if_flush) | (~w_is_iside & d_flush)))
-				w_abort <= 1'b1;
-
-			// Walker FSM
 			case (w_state)
 				W_IDLE: begin
 					w_req_active <= 1'b0;
-					if (start_d_walk) begin
+					if (start_d_walk | start_i_walk) begin
 						w_state      <= W_RD0;
 						w_req_active <= 1'b1;
-						w_is_iside   <= 1'b0;
-						w_vpn        <= dw_pend_vpn;
-						w_vsid       <= dw_pend_vsid;
-						w_key        <= dw_pend_key;
-						w_store      <= dw_pend_store;
-						w_dcbz       <= dw_pend_dcbz;
-						w_way        <= dw_pend_way;
-						w_h          <= 1'b0;
-						w_pte_idx    <= 3'd0;
-						w_found      <= 1'b0;
-						w_pfault     <= 1'b0;
-						w_abort      <= 1'b0;
-						w_need_r     <= 1'b0;
-						w_need_c     <= 1'b0;
-						w_c_set      <= 1'b0;
-						w_tlbie_seen <= 1'b0;
-					end else if (start_i_walk) begin
-						w_state      <= W_RD0;
-						w_req_active <= 1'b1;
-						w_is_iside   <= 1'b1;
-						w_vpn        <= iw_pend_vpn;
-						w_vsid       <= iw_pend_vsid;
-						w_key        <= iw_pend_key;
-						w_store      <= 1'b0;
-						w_dcbz       <= 1'b0;
-						w_way        <= iw_pend_way;
-						w_h          <= 1'b0;
-						w_pte_idx    <= 3'd0;
-						w_found      <= 1'b0;
-						w_pfault     <= 1'b0;
-						w_abort      <= 1'b0;
-						w_need_r     <= 1'b0;
-						w_need_c     <= 1'b0;
-						w_c_set      <= 1'b0;
-						w_tlbie_seen <= 1'b0;
 					end
 				end
 
 				W_RD0: begin
 					if (ptw_ack) begin
 						if (w_abort | (w_is_iside & if_flush) | (~w_is_iside & d_flush)) begin
-							w_abort      <= 1'b1;
 							w_req_active <= 1'b0;
 							w_state      <= W_DONE;
 						end else if (ptw_rdata == w_match) begin
 							w_state      <= W_RD1;
 							w_req_active <= 1'b1;
-						end else if (w_pte_idx != 3'd7) begin
-							w_pte_idx    <= w_pte_idx + 3'd1;
-							w_req_active <= 1'b1;
-						end else if (~w_h) begin
-							w_h          <= 1'b1;
-							w_pte_idx    <= 3'd0;
+						end else if ((w_pte_idx != 3'd7) | ~w_h) begin
 							w_req_active <= 1'b1;
 						end else begin
 							w_req_active <= 1'b0;
@@ -847,27 +841,17 @@ module ppc604_mmu (
 
 				W_RD1: begin
 					if (ptw_ack) begin
-						w_pte_w1 <= ptw_rdata;
-						w_found  <= 1'b1;
-						if (w_abort | (w_is_iside & if_flush) | (~w_is_iside & d_flush)) begin
-							w_abort      <= 1'b1;
+						if (w_abort | (w_is_iside & if_flush) | (~w_is_iside & d_flush) |
+						    prot_fault(w_key, ptw_rdata[1:0], w_store)) begin
 							w_req_active <= 1'b0;
 							w_state      <= W_DONE;
-						end else if (prot_fault(w_key, ptw_rdata[1:0], w_store)) begin
-							w_pfault     <= 1'b1;
-							w_req_active <= 1'b0;
-							w_state      <= W_DONE;
+						end else if (~ptw_rdata[8] |
+						             (w_store & ~(w_dcbz & (ptw_rdata[6] | ptw_rdata[5])) & ~ptw_rdata[7])) begin
+							w_state      <= W_WR_RC;
+							w_req_active <= 1'b1;
 						end else begin
-							w_c_set  <= w_store & ~(w_dcbz & (ptw_rdata[6] | ptw_rdata[5]));
-							w_need_r <= ~ptw_rdata[8];
-							w_need_c <= w_store & ~(w_dcbz & (ptw_rdata[6] | ptw_rdata[5])) & ~ptw_rdata[7];
-							if (~ptw_rdata[8] | (w_store & ~(w_dcbz & (ptw_rdata[6] | ptw_rdata[5])) & ~ptw_rdata[7])) begin
-								w_state      <= W_WR_RC;
-								w_req_active <= 1'b1;
-							end else begin
-								w_req_active <= 1'b0;
-								w_state      <= W_DONE;
-							end
+							w_req_active <= 1'b0;
+							w_state      <= W_DONE;
 						end
 					end
 				end
@@ -882,17 +866,10 @@ module ppc604_mmu (
 				W_DONE: begin
 					w_state <= W_IDLE;
 					if (~w_abort & ~w_tlbie_seen & ~tlbie_req) begin
-						if (w_is_iside & ~if_flush & (~w_found | w_pfault)) begin
-							i_wfault_v    <= 1'b1;
-							i_wfault_vpn  <= w_vpn;
-							i_wfault_srr1 <= ~w_found ? X_NOPAGE : X_PROT;
-						end else if (~w_is_iside & ~d_flush & (~w_found | w_pfault)) begin
-							d_wfault_v     <= 1'b1;
-							d_wfault_vpn   <= w_vpn;
-							d_wfault_store <= w_store;
-							d_wfault_dsisr <= (~w_found ? X_NOPAGE : X_PROT) |
-							                  (w_store ? X_STORE : 32'd0);
-						end
+						if (w_is_iside & ~if_flush & (~w_found | w_pfault))
+							i_wfault_v <= 1'b1;
+						else if (~w_is_iside & ~d_flush & (~w_found | w_pfault))
+							d_wfault_v <= 1'b1;
 					end
 				end
 
@@ -909,7 +886,6 @@ module ppc604_mmu (
 		if2_sr_q[27:24],
 		d1_sr_q[28],
 		itlb_q0.c, itlb_q1.c,
-		sr_wr_stale_i_q, sr_wr_stale_d_q,
 		ibat_q[0][26:13], ibat_q[1][26:7],
 		ibat_q[2][26:13], ibat_q[3][26:7],
 		ibat_q[4][26:13], ibat_q[5][26:7],
