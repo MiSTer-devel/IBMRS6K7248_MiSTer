@@ -400,7 +400,6 @@ always @(posedge clk_mem) begin
 	if (~ioctl_download & dl_q & rom_dl) begin rom_dl <= 0; rom_loaded <= 1; end
 end
 wire rom_up_busy;
-assign ioctl_wait = rom_up_busy | (rom_rst_cnt != 4'd0);
 
 reg  [1:0] locked_m = 0;
 always @(posedge clk_mem) locked_m <= {locked_m[0], pll_locked};
@@ -423,6 +422,7 @@ always @(posedge clk_mem) begin
 	cpu_reset_m <= reset_in[2] | ~locked_m[1] | rom_dl | ~rom_loaded;
 	mem_reset_m <= ~locked_m[1] | (reset_in[2] & ~rom_dl) | (rom_rst_cnt != 4'd0);
 end
+assign ioctl_wait = rom_up_busy | (rom_rst_cnt != 4'd0) | mem_reset_m;
 
 // the settings the machine runs with: the OSD's, taken while the machine is in reset (Apply and
 // reset, the board's reset, a core load, a ROM load). "Changes pending" while an OSD setting differs:
@@ -503,7 +503,7 @@ IBMRS6K7248_system #(.USE_PPC604_V2(USE_PPC604_V2), .BUS_HZ(BUS_HZ), .TB_HZ(TB_H
 	.clk_b(clk_mem),
 	.reset_b(cpu_reset_m),
 	.reset_mem(mem_reset_m),
-	.up_wr(rom_wr & (rom_rst_cnt == 4'd0)),
+	.up_wr(rom_wr & (rom_rst_cnt == 4'd0) & ~mem_reset_m),
 	.up_addr(ioctl_addr),
 	.up_data(ioctl_dout),
 	.up_busy(rom_up_busy),
