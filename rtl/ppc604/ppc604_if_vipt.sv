@@ -265,6 +265,7 @@ module ppc604_if_vipt
 	logic [3:0]  inv_match1_q;
 	logic        inv_set1_saved_q;
 	logic        snoop_ack_q;
+	logic        snoop_ep_q;
 	logic        icbi_ack_q;
 	logic        fill_snoop_hit;
 
@@ -417,6 +418,7 @@ module ppc604_if_vipt
 		logic [2:0]  cr_fld;
 		logic        ir;
 		logic        le;
+		logic        ice;
 	} btb_upd_slim_t;
 
 	btb_upd_slim_t           upd_q;
@@ -512,15 +514,25 @@ module ppc604_if_vipt
 	logic [29:0] ras_top_q;
 	wire [31:0] ras_read_target = {ras_top_q, 2'b00};
 
-	// Stage s2 / IF2 BTB, ITT & RAS Resolution (1-LUT pre-reduced hits)
-	wire fold_ok0 = ~s2_btb_meta0.fold | (~iabr_be_q & ~s2_ep_dirty & s2_btb_ep_ok0);
-	wire fold_ok1 = ~s2_btb_meta1.fold | (~iabr_be_q & ~s2_ep_dirty & s2_btb_ep_ok1);
-	wire btb_hit0 = btb_read_valid & (&s2_btb_teq0) & fold_ok0;
-	wire btb_hit1 = btb_read_valid & (&s2_btb_teq1) & fold_ok1;
-	wire btb_hit  = btb_hit0 | btb_hit1;
-	wire btb_way  = btb_hit0 ? 1'b0 : btb_hit1 ? 1'b1 :
-	                (btb_read_valid & ~s2_btb_meta0.valid) ? 1'b0 :
-	                (btb_read_valid & ~s2_btb_meta1.valid) ? 1'b1 : s2_btb_lru;
+	wire le_mode_flip = ~reset & (msr_le != msr_le_prev_q);
+	wire s1_ep_inc    = (br_upd.valid & ~br_upd.fault_kill & br_upd.epoch_step) |
+	                    le_mode_flip | snoop_ep_q;
+
+	// Stage s2 / IF2 BTB, ITT & RAS Resolution (strictly 2 LUT6 levels to btb_hit0/1, 3 LUT6 levels to if2_pred_*)
+	wire fold_ok0     = ~s2_btb_meta0.fold | (~iabr_be_q & ~s2_ep_dirty & s2_btb_ep_ok0 & ic_enable & ~s2_itlb.wimg[2]);
+	wire fold_ok1     = ~s2_btb_meta1.fold | (~iabr_be_q & ~s2_ep_dirty & s2_btb_ep_ok1 & ic_enable & ~s2_itlb.wimg[2]);
+	(* keep = 1 *) wire btb_hit0     = btb_read_valid & (&s2_btb_teq0) & fold_ok0;
+	(* keep = 1 *) wire btb_hit1_raw = btb_read_valid & (&s2_btb_teq1) & fold_ok1;
+	wire btb_hit1     = btb_hit1_raw & ~btb_hit0;
+	wire btb_hit      = btb_hit0 | btb_hit1_raw;
+	wire btb_tag_hit0 = btb_read_valid & (&s2_btb_teq0);
+	wire btb_tag_hit1 = btb_read_valid & (&s2_btb_teq1);
+	wire btb_way      = btb_hit0     ? 1'b0 :
+	                    btb_hit1_raw ? 1'b1 :
+	                    btb_tag_hit0 ? 1'b0 :
+	                    btb_tag_hit1 ? 1'b1 :
+	                    (btb_read_valid & ~s2_btb_meta0.valid) ? 1'b0 :
+	                    (btb_read_valid & ~s2_btb_meta1.valid) ? 1'b1 : s2_btb_lru;
 
 	btb_s2_meta_t btb_meta_hit;
 	assign btb_meta_hit    = btb_hit0 ? s2_btb_meta0 : s2_btb_meta1;
@@ -530,9 +542,9 @@ module ppc604_if_vipt
 	wire        btb_is_ctr  = btb_meta_hit.ctr;
 	wire        btb_itt     = btb_meta_hit.itt;
 	wire        btb_fold    = btb_meta_hit.fold;
-	wire        btb_hit_cf  = (btb_hit0 & s2_btb_meta0.cf) | (btb_hit1 & s2_btb_meta1.cf);
-	wire [29:0] btb_target  = btb_hit0 ? s2_btb_tgt0 : s2_btb_tgt1;
-	wire        btb_taken   = (btb_hit0 & s2_btb_meta0.count[1]) | (btb_hit1 & s2_btb_meta1.count[1]);
+	wire        btb_hit_cf  = btb_hit0 ? s2_btb_meta0.cf       : (btb_hit1_raw & s2_btb_meta1.cf);
+	wire [29:0] btb_target  = btb_hit0 ? s2_btb_tgt0           : s2_btb_tgt1;
+	wire        btb_taken   = btb_hit0 ? s2_btb_meta0.count[1] : (btb_hit1_raw & s2_btb_meta1.count[1]);
 
 	wire        itt_match    = itt_read_valid & (&s2_itt_teq);
 	wire        ras_nonempty = (ras_scount != 4'd0);
@@ -550,9 +562,9 @@ module ppc604_if_vipt
 	wire [31:0] way0_pred  = s2_btb_meta0.count[1] ? way0_t_pc : (s2_btb_meta0.cf ? if2_pc8 : if2_pc4);
 	wire [31:0] way1_pred  = s2_btb_meta1.count[1] ? way1_t_pc : (s2_btb_meta1.cf ? if2_pc8 : if2_pc4);
 
-	wire [31:0] if2_pred_pc   = btb_hit0 ? way0_pred : (btb_hit1 ? way1_pred : if2_pc4);
-	wire        if2_pred_jump = (btb_hit0 & (s2_btb_meta0.count[1] | s2_btb_meta0.cf)) |
-	                            (btb_hit1 & (s2_btb_meta1.count[1] | s2_btb_meta1.cf));
+	wire [31:0] if2_pred_pc   = btb_hit0 ? way0_pred : (btb_hit1_raw ? way1_pred : if2_pc4);
+	wire        if2_pred_jump = btb_hit0 ? (s2_btb_meta0.count[1] | s2_btb_meta0.cf) :
+	                                       (btb_hit1_raw & (s2_btb_meta1.count[1] | s2_btb_meta1.cf));
 
 	// Stage s2 / IF2 Tag Compare, 4:1 Way Mux, IABR & ISI (100% FF-to-FF; shared with IC_SYN_CHK)
 	wire [2:0]  if2_munged_word = if2_pc[4:2] ^ {2'b00, if2_le};
@@ -735,8 +747,6 @@ module ppc604_if_vipt
 	                                (ic_state == IC_SYN_WAIT));
 	(* keep = 1 *) wire s2_ce_bp = ((ic_state == IC_PIPE) & ~if2_stall);
 
-	wire        le_mode_flip = ~reset & (msr_le != msr_le_prev_q);
-	wire        s1_ep_inc    = (br_upd.valid & ~br_upd.fault_kill & br_upd.epoch_step) | le_mode_flip;
 	wire [19:0] s1_cmp_rpn   = (ic_state == IC_SYN_WAIT) ? miss_rpn : itlb_in.rpn;
 
 	always_ff @(posedge clk) begin
@@ -852,6 +862,7 @@ module ppc604_if_vipt
 		hit_plru_val_q <= plru_touch(s2_plru_q, way_hit_sel);
 
 		// Clear pulse acks when requester drops req (or after 1 cycle pulse)
+		snoop_ep_q <= 1'b0;
 		if (~snoop_req) snoop_ack_q <= 1'b0;
 		else if (snoop_ack_q) snoop_ack_q <= 1'b0;
 		if (~icbi_req)  icbi_ack_q  <= 1'b0;
@@ -874,6 +885,7 @@ module ppc604_if_vipt
 			end
 			INV_WAIT0: begin
 				inv_match0_q <= inv_tag_cmp_now;
+				snoop_ep_q   <= inv_is_snoop;
 				inv_state    <= INV_WR0;
 			end
 			INV_WR0: begin
@@ -1110,6 +1122,7 @@ module ppc604_if_vipt
 			inval_pend       <= 1'b0;
 			inv_set1_saved_q <= 1'b0;
 			snoop_ack_q      <= 1'b0;
+			snoop_ep_q       <= 1'b0;
 			icbi_ack_q       <= 1'b0;
 			fill_snoop_hit   <= 1'b0;
 			s1_valid         <= 1'b0;
@@ -1128,7 +1141,8 @@ module ppc604_if_vipt
 	wire fold_wrap = epoch_inc & (&fold_epoch);
 
 	// Registered training packet evaluates BTB update off EX critical path
-	wire fold_mode_ok  = fold_prev_ok & (fold_prev_ir == upd_q.ir) & (fold_prev_le == upd_q.le);
+	wire fold_mode_ok  = fold_prev_ok & ic_enable & upd_q.ice &
+	                     (fold_prev_ir == upd_q.ir) & (fold_prev_le == upd_q.le);
 	wire upd_is_b      = (upd_q.opcd == 6'd18) & (upd_q.low2 == 2'b00);
 	wire upd_fold_cand = upd_is_b & fold_mode_ok & (fold_prev_pc4_w == upd_q.pc_w) &
 	                     (upd_q.pc_w[11:2] != 10'd0) & ~iabr_be_q;
@@ -1145,8 +1159,10 @@ module ppc604_if_vipt
 	wire [1:0] upd_cf_cnt = upd_q.br_taken ?
 	                        (~upd_q.btb_hit ? 2'd2 : (upd_q.btb_cnt == 2'd3) ? 2'd3 : (upd_q.btb_cnt + 2'd1)) :
 	                        (~upd_q.btb_hit ? 2'd1 : (upd_q.btb_cnt == 2'd0) ? 2'd0 : (upd_q.btb_cnt - 2'd1));
-	wire upd_ind_q     = ((upd_q.br_kind == BR_LR) & ~upd_q.br_lk) | (upd_q.br_kind == BR_CTR);
-	wire btb_meta_itt  = upd_ind_q & (upd_q.itt_hit | upd_q.pc_miss);
+	wire upd_ind_q       = ((upd_q.br_kind == BR_LR) & ~upd_q.br_lk) | (upd_q.br_kind == BR_CTR);
+	wire btb_meta_itt    = upd_ind_q & (upd_q.itt_hit | upd_q.pc_miss);
+	wire upd_not_tkn_imm = (upd_q.was_cf & (upd_q.br_kind == BR_IMM)) | (upd_q.orig_br == BR_IMM);
+	wire upd_use_br_tgt  = upd_cf_cand | (~upd_q.br_taken & upd_not_tkn_imm);
 
 	always_comb begin
 		btb_widx = btb_index({upd_q.pc_w, 2'b00});
@@ -1177,8 +1193,9 @@ module ppc604_if_vipt
 					btb_we   = 1'b1;
 					btb_wtgt = 1'b1;
 					btb_wcnt = upd_cf_cnt;
-				end else if (upd_q.btb_hit & ((upd_q.orig_br != BR_NONE) | upd_q.was_cf)) begin
+				end else if (~upd_q.was_fold & upd_q.btb_hit & ((upd_q.orig_br != BR_NONE) | upd_q.was_cf)) begin
 					btb_we   = 1'b1;
+					btb_wtgt = upd_not_tkn_imm;
 					btb_wcnt = (upd_q.btb_cnt == 2'd0) ? 2'd0 : (upd_q.btb_cnt - 2'd1);
 				end else if (upd_q.btb_hit & ~upd_q.was_fold) begin
 					btb_clr  = 1'b1;
@@ -1186,7 +1203,7 @@ module ppc604_if_vipt
 			end
 		end
 
-		btb_wtgt_data = upd_cf_cand ? upd_q.br_tgt_w : upd_q.next_pc_w;
+		btb_wtgt_data = upd_use_br_tgt ? upd_q.br_tgt_w : upd_q.next_pc_w;
 		btb_new_meta  = {
 			btb_we,
 			btb_wtag,
@@ -1241,13 +1258,13 @@ module ppc604_if_vipt
 		btb_wway_q       <= btb_wway;
 		btb_new_meta_q   <= btb_new_meta;
 		btb_wtgt_data_q  <= btb_wtgt_data;
-		btb_read_valid   <= ~reset & ~btb_sweep;
+		btb_read_valid   <= ~reset & ~btb_sweep & ~fold_wrap;
 
 		upd_q.final_ok   <= br_upd.final_ok;
 		upd_q.first_uop  <= br_upd.first_uop;
 		upd_q.is_rfi     <= br_upd.is_rfi;
 		upd_q.is_mtmsr   <= br_upd.is_mtmsr;
-		upd_q.is_xlate   <= br_upd.is_xlate;
+		upd_q.is_xlate   <= br_upd.is_xlate | br_upd.epoch_step;
 		upd_q.is_sc      <= br_upd.is_sc;
 		upd_q.pc_w       <= br_upd.pc[31:2];
 		upd_q.opcd       <= br_upd.insn[31:26];
@@ -1277,12 +1294,13 @@ module ppc604_if_vipt
 		upd_q.cr_fld     <= br_upd.cr_fld;
 		upd_q.ir         <= msr_ir;
 		upd_q.le         <= msr_le;
+		upd_q.ice        <= ic_enable;
 		upd_valid_q      <= br_upd.valid & ~br_upd.fault_kill & ~reset;
 		msr_le_prev_q    <= msr_le;
 
 		if (upd_valid_q) begin
 			fold_prev_ok    <= upd_q.final_ok & upd_q.first_uop & (upd_q.orig_br == BR_NONE) &
-			                   ~upd_q.was_fold & ~upd_q.was_cf &
+			                   ~upd_q.was_fold & ~upd_q.was_cf & upd_q.ice & ic_enable &
 			                   ~(upd_q.is_rfi | upd_q.is_mtmsr | upd_q.is_xlate | upd_q.is_sc);
 			fold_prev_ir    <= upd_q.ir;
 			fold_prev_le    <= upd_q.le;
@@ -1304,7 +1322,7 @@ module ppc604_if_vipt
 			btb_sweep_idx <= btb_sweep_idx + 1'd1;
 			if (&btb_sweep_idx) btb_sweep <= 1'b0;
 		end
-		if (fold_wrap) begin
+		if (fold_wrap & ~btb_sweep) begin
 			btb_sweep     <= 1'b1;
 			btb_sweep_idx <= '0;
 		end
@@ -1419,6 +1437,13 @@ module ppc604_if_vipt
 				       {ras_top_q, 2'b00}, {ras_speculative[ras_stop], 2'b00}, ras_sync_q);
 		end
 		if (~reset) begin
+			if (btb_hit0 & btb_hit1)
+				$fatal(1, "ppc604_if_vipt: simultaneous btb_hit0 and btb_hit1");
+			if (btb_sweep & (btb_hit0 | btb_hit1))
+				$fatal(1, "ppc604_if_vipt: BTB hit during btb_sweep");
+			if ((if2_fast_hit | ans_done) & if2_unc &
+			    ((btb_hit & btb_fold & ~btb_hit_cf & ~iabr_be_q) | (btb_hit_cf & ~iabr_be_q)))
+				$fatal(1, "ppc604_if_vipt: fold or cf emitted on uncached fetch");
 			if (fq_inflight > 3'd3)
 				$fatal(1, "ppc604_if_vipt: fq_inflight overflow (%0d)", fq_inflight);
 			if ((ic_state == IC_PIPE) & ~if2_stall & s1_valid & ~redir_valid &

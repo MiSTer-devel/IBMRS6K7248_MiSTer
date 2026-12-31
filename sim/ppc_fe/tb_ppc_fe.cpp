@@ -1852,6 +1852,421 @@ static void test_ile0_le1_fold_mode_isolation(FeHarness& h) {
 	std::printf("  PASS: ILE=0/LE=1 fold/cf isolation, delayed-IR stamp immunity & 16-flip epoch wrap verified.\n");
 }
 
+// Test 8: BTB cf Target-Grafting Fix, Duplicate-Way Isolation, Uncached Fold Gate & DMA Snoop Epoch
+static void test_btb_cf_target_graft_way_isolation_and_uncached_fold(FeHarness& h) {
+	std::printf("[TEST 8] BTB cf Target-Grafting Fix, Duplicate-Way Isolation, Uncached Fold Gate & DMA Snoop Epoch...\n");
+	h.phys_mem.clear();
+	h.vmap.clear();
+
+	h.map_page(0x0000C000u, 0x0000C000u, 0x2, 0);
+	h.map_page(0x0040C000u, 0x0040C000u, 0x2, 0);
+
+	// 8a. Not-taken cf target-grafting regression (exact OS/2 0x000CED9C bug):
+	//   PC_A = 0x0000C100: addi r3, r3, 1
+	//   PC_A+4 = 0x0000C104: bc 12, 2, 0x0000C140 (+0x3C) -> cf_tgt = 0x0000C140 >> 2
+	//   PC_B = 0x0040C100: shares exact btb_index(0x0000C100), evicts Way 0 target to 0x000CED9C!
+	h.write_phys(0x0000C100u, enc_addi(3, 3, 1));
+	h.write_phys(0x0000C104u, enc_bc(12, 2, 0x3C, false));
+	h.write_phys(0x0000C108u, enc_addi(4, 4, 2));
+	h.write_phys(0x0000C140u, enc_addi(5, 5, 3));
+
+	h.reset_dut(0x0000C100u, false, true);
+	h.init_gprs();
+	h.top->msr_ir    = 1;
+	h.top->msr_le    = 0;
+	h.top->ic_enable = 1;
+
+	// Teach cf=1 at PC_A (0x0000C100) in Way 0 and strengthen count to 3 (strongly taken)
+	h.top->bupd_valid      = 1;
+	h.top->bupd_final_ok   = 1;
+	h.top->bupd_first_uop  = 1;
+	h.top->bupd_pc         = 0x0000C100u;
+	h.top->bupd_insn       = enc_addi(3, 3, 1);
+	h.top->bupd_next_pc    = 0x0000C104u;
+	h.top->bupd_btb_way    = 0;
+	h.top->bupd_cfok_class = 1;
+	h.tick();
+
+	h.clear_bupd();
+	h.top->bupd_valid     = 1;
+	h.top->bupd_final_ok  = 1;
+	h.top->bupd_first_uop = 1;
+	h.top->bupd_pc        = 0x0000C104u;
+	h.top->bupd_insn      = enc_bc(12, 2, 0x3C, false);
+	h.top->bupd_orig_br   = 1; // BR_IMM
+	h.top->bupd_br_kind   = 1; // BR_IMM
+	h.top->bupd_bo        = 12;
+	h.top->bupd_bi        = 2;
+	h.top->bupd_br_taken  = 1;
+	h.top->bupd_br_target = 0x0000C140u;
+	h.top->bupd_next_pc   = 0x0000C140u;
+	h.tick();
+	h.clear_bupd();
+	h.tick();
+	h.tick();
+
+	// Strengthen PC_A cf entry from count=2 -> count=3
+	h.top->bupd_valid     = 1;
+	h.top->bupd_final_ok  = 1;
+	h.top->bupd_first_uop = 1;
+	h.top->bupd_pc        = 0x0000C100u;
+	h.top->bupd_insn      = enc_addi(3, 3, 1);
+	h.top->bupd_br_kind   = 1; // BR_IMM
+	h.top->bupd_br_taken  = 1;
+	h.top->bupd_br_target = 0x0000C140u;
+	h.top->bupd_next_pc   = 0x0000C140u;
+	h.top->bupd_btb_hit   = 1;
+	h.top->bupd_btb_way   = 0;
+	h.top->bupd_btb_cnt   = 2;
+	h.top->bupd_was_cf    = 1;
+	h.top->bupd_cf_bo     = 12;
+	h.top->bupd_cf_bi     = 2;
+	h.tick();
+	h.clear_bupd();
+	h.tick();
+	h.tick();
+
+	// Confirm PC_A (0x0000C100) exits IF2 with cf=1, btb_way=0, btb_cnt=3, cf_tgt=0x0000C140>>2
+	h.top->redir_valid = 1;
+	h.top->redir_pc    = 0x0000C100u;
+	h.tick();
+	h.top->redir_valid = 0;
+
+	bool saw_inflight_cf = false;
+	for (int c = 0; c < 30; c++) {
+		if (h.top->rf_ex_valid && h.top->rf_ex_pc == 0x0000C100u) {
+			assert(h.top->rf_ex_cf      == 1);
+			assert(h.top->rf_ex_btb_hit == 1);
+			assert(h.top->rf_ex_btb_way == 0);
+			assert(h.top->rf_ex_btb_cnt == 3);
+			assert(h.top->rf_ex_cf_tgt  == (0x0000C140u >> 2));
+			assert(h.top->rf_ex_pred_pc == 0x0000C140u);
+			saw_inflight_cf = true;
+			break;
+		}
+		h.tick();
+	}
+	assert(saw_inflight_cf);
+
+	// While PC_A is in flight, same-set branch PC_B = 0x0040C100 overwrites Way 0 target with 0x000CED9C!
+	h.top->bupd_valid     = 1;
+	h.top->bupd_final_ok  = 1;
+	h.top->bupd_first_uop = 1;
+	h.top->bupd_pc        = 0x0040C100u;
+	h.top->bupd_insn      = enc_b(0x20, true);
+	h.top->bupd_orig_br   = 2; // BR_CTR (bctrl)
+	h.top->bupd_br_kind   = 2;
+	h.top->bupd_br_lk     = 1;
+	h.top->bupd_bo        = 20;
+	h.top->bupd_br_taken  = 1;
+	h.top->bupd_br_target = 0x000CED9Cu;
+	h.top->bupd_next_pc   = 0x000CED9Cu;
+	h.top->bupd_btb_way   = 0;
+	h.tick();
+	h.clear_bupd();
+	h.tick();
+	h.tick();
+
+	// Now in-flight PC_A commits NOT TAKEN (br_taken=0, btb_cnt 3 -> 2, still predicted taken!):
+	// Must restore btb_target0[idx] = 0x0000C140 >> 2 alongside btb_meta0[idx], NOT graft 0x000CED9C!
+	h.top->bupd_valid     = 1;
+	h.top->bupd_final_ok  = 1;
+	h.top->bupd_first_uop = 1;
+	h.top->bupd_pc        = 0x0000C100u;
+	h.top->bupd_insn      = enc_addi(3, 3, 1);
+	h.top->bupd_br_kind   = 1; // BR_IMM
+	h.top->bupd_br_taken  = 0;
+	h.top->bupd_br_target = 0x0000C140u;
+	h.top->bupd_next_pc   = 0x0000C108u;
+	h.top->bupd_pc_miss   = 1;
+	h.top->bupd_btb_hit   = 1;
+	h.top->bupd_btb_way   = 0;
+	h.top->bupd_btb_cnt   = 3;
+	h.top->bupd_was_cf    = 1;
+	h.top->bupd_cf_bo     = 12;
+	h.top->bupd_cf_bi     = 2;
+	h.tick();
+	h.clear_bupd();
+	h.tick();
+	h.tick();
+
+	// Re-fetch PC_A (0x0000C100): cf_tgt MUST still be 0x0000C140 >> 2 (NEVER grafted 0x000CED9C!)
+	h.top->redir_valid = 1;
+	h.top->redir_pc    = 0x0000C100u;
+	h.tick();
+	h.top->redir_valid = 0;
+
+	bool graft_prevented = false;
+	for (int c = 0; c < 30; c++) {
+		if (h.top->rf_ex_valid && h.top->rf_ex_pc == 0x0000C100u) {
+			if (h.top->rf_ex_cf != 1 || h.top->rf_ex_cf_tgt != (0x0000C140u >> 2) ||
+			    h.top->rf_ex_pred_pc != 0x0000C140u) {
+				std::fprintf(stderr,
+				             "FAIL cf target-grafting: cf=%u cf_tgt=0x%08x pred_pc=0x%08x (expected 0x0000C140)!\n",
+				             unsigned(h.top->rf_ex_cf), unsigned(h.top->rf_ex_cf_tgt) << 2,
+				             unsigned(h.top->rf_ex_pred_pc));
+				std::exit(1);
+			}
+			graft_prevented = true;
+			break;
+		}
+		h.tick();
+	}
+	assert(graft_prevented);
+
+	// 8b. Duplicate same-tag Way-0 + Way-1 BTB hit isolation & stale-epoch in-place overwrite:
+	// Put PC_D = 0x0000C200 in Way 0 as non-cf branch (cf=0, cf_bo=0, tgt=0x0000C280)
+	// AND in Way 1 as cf=1 (cf_bo=12, cf_bi=2, tgt=0x0000C240).
+	h.write_phys(0x0000C200u, enc_addi(6, 6, 1));
+	h.write_phys(0x0000C204u, enc_bc(12, 2, 0x3C, false));
+	h.write_phys(0x0000C240u, enc_addi(7, 7, 1));
+	h.write_phys(0x0000C280u, enc_addi(8, 8, 1));
+
+	// Write Way 0 at 0x0000C200 (fold=0, cf=0, cf_bo=0, tgt=0x0000C280)
+	h.top->bupd_valid     = 1;
+	h.top->bupd_final_ok  = 1;
+	h.top->bupd_first_uop = 1;
+	h.top->bupd_pc        = 0x0000C200u;
+	h.top->bupd_insn      = enc_bc(12, 0, 0x80, false);
+	h.top->bupd_orig_br   = 1;
+	h.top->bupd_br_kind   = 1;
+	h.top->bupd_bo        = 12;
+	h.top->bupd_br_taken  = 1;
+	h.top->bupd_br_target = 0x0000C280u;
+	h.top->bupd_next_pc   = 0x0000C280u;
+	h.top->bupd_btb_way   = 0;
+	h.tick();
+	h.clear_bupd();
+	h.tick();
+	h.tick();
+
+	// Write Way 1 at 0x0000C200 as cf=1 (cf_bo=12, cf_bi=2, tgt=0x0000C240)
+	h.top->bupd_valid      = 1;
+	h.top->bupd_final_ok   = 1;
+	h.top->bupd_first_uop  = 1;
+	h.top->bupd_pc         = 0x0000C200u;
+	h.top->bupd_insn       = enc_addi(6, 6, 1);
+	h.top->bupd_next_pc    = 0x0000C204u;
+	h.top->bupd_btb_way    = 1;
+	h.top->bupd_cfok_class = 1;
+	h.tick();
+
+	h.clear_bupd();
+	h.top->bupd_valid     = 1;
+	h.top->bupd_final_ok  = 1;
+	h.top->bupd_first_uop = 1;
+	h.top->bupd_pc        = 0x0000C204u;
+	h.top->bupd_insn      = enc_bc(12, 2, 0x3C, false);
+	h.top->bupd_orig_br   = 1;
+	h.top->bupd_br_kind   = 1;
+	h.top->bupd_bo        = 12;
+	h.top->bupd_bi        = 2;
+	h.top->bupd_br_taken  = 1;
+	h.top->bupd_br_target = 0x0000C240u;
+	h.top->bupd_next_pc   = 0x0000C240u;
+	h.tick();
+	h.clear_bupd();
+	h.tick();
+	h.tick();
+
+	// Fetch 0x0000C200 with duplicate valid tags in Way 0 (cf=0) and Way 1 (cf=1):
+	// Way 0 MUST win cleanly with cf=0 (zero Way-1 cf=1 mixing onto Way-0 cf_bo=0!)
+	h.top->redir_valid = 1;
+	h.top->redir_pc    = 0x0000C200u;
+	h.tick();
+	h.top->redir_valid = 0;
+
+	bool way0_isolated = false;
+	for (int c = 0; c < 30; c++) {
+		if (h.top->rf_ex_valid && h.top->rf_ex_pc == 0x0000C200u) {
+			if (h.top->rf_ex_cf != 0 || h.top->rf_ex_btb_way != 0 || h.top->rf_ex_pred_pc != 0x0000C280u) {
+				std::fprintf(stderr, "FAIL duplicate-way mixing: cf=%u way=%u pred=0x%08x!\n",
+				             unsigned(h.top->rf_ex_cf), unsigned(h.top->rf_ex_btb_way),
+				             unsigned(h.top->rf_ex_pred_pc));
+				std::exit(1);
+			}
+			way0_isolated = true;
+			break;
+		}
+		h.tick();
+	}
+	assert(way0_isolated);
+
+	// Retire 0x0000C200 as non-branch -> clears Way 0, exposing pure Way 1 cf=1 entry
+	h.top->bupd_valid     = 1;
+	h.top->bupd_final_ok  = 1;
+	h.top->bupd_first_uop = 1;
+	h.top->bupd_pc        = 0x0000C200u;
+	h.top->bupd_insn      = enc_addi(6, 6, 1);
+	h.top->bupd_next_pc   = 0x0000C204u;
+	h.top->bupd_pc_miss   = 1;
+	h.top->bupd_btb_hit   = 1;
+	h.top->bupd_btb_way   = 0;
+	h.tick();
+	h.clear_bupd();
+	h.tick();
+	h.tick();
+
+	h.top->redir_valid = 1;
+	h.top->redir_pc    = 0x0000C200u;
+	h.tick();
+	h.top->redir_valid = 0;
+
+	bool way1_clean = false;
+	for (int c = 0; c < 30; c++) {
+		if (h.top->rf_ex_valid && h.top->rf_ex_pc == 0x0000C200u) {
+			assert(h.top->rf_ex_btb_hit == 1 && h.top->rf_ex_btb_way == 1);
+			assert(h.top->rf_ex_cf == 1 && h.top->rf_ex_cf_bo == 12 && h.top->rf_ex_cf_bi == 2);
+			assert(h.top->rf_ex_cf_tgt == (0x0000C240u >> 2));
+			way1_clean = true;
+			break;
+		}
+		h.tick();
+	}
+	assert(way1_clean);
+
+	// Step fold_epoch: Way 1 now has fold_ok=0, but btb_way MUST select Way 1 (same-tag overwrite in place!)
+	h.top->bupd_valid      = 1;
+	h.top->bupd_epoch_step = 1;
+	h.tick();
+	h.clear_bupd();
+	h.tick();
+
+	h.top->redir_valid = 1;
+	h.top->redir_pc    = 0x0000C200u;
+	h.tick();
+	h.top->redir_valid = 0;
+
+	bool same_tag_way_reused = false;
+	for (int c = 0; c < 30; c++) {
+		if (h.top->rf_ex_valid && h.top->rf_ex_pc == 0x0000C200u) {
+			assert(h.top->rf_ex_btb_hit == 0 && h.top->rf_ex_cf == 0);
+			assert(h.top->rf_ex_btb_way == 1);
+			same_tag_way_reused = true;
+			break;
+		}
+		h.tick();
+	}
+	assert(same_tag_way_reused);
+
+	// 8c. Uncached fold gate (HID0[ICE]=0 and WIMG[I]=1) + DMA write-snoop fold_epoch step
+	h.write_phys(0x0000C300u, enc_addi(9, 9, 1));
+	h.write_phys(0x0000C304u, enc_b(0x1C, false)); // b 0x0000C320
+	h.write_phys(0x0000C320u, enc_addi(10, 10, 2));
+
+	h.top->bupd_valid      = 1;
+	h.top->bupd_final_ok   = 1;
+	h.top->bupd_first_uop  = 1;
+	h.top->bupd_pc         = 0x0000C300u;
+	h.top->bupd_insn       = enc_addi(9, 9, 1);
+	h.top->bupd_next_pc    = 0x0000C304u;
+	h.top->bupd_cfok_class = 1;
+	h.tick();
+
+	h.clear_bupd();
+	h.top->bupd_valid     = 1;
+	h.top->bupd_final_ok  = 1;
+	h.top->bupd_first_uop = 1;
+	h.top->bupd_pc        = 0x0000C304u;
+	h.top->bupd_insn      = enc_b(0x1C, false);
+	h.top->bupd_orig_br   = 1;
+	h.top->bupd_br_kind   = 1;
+	h.top->bupd_bo        = 20;
+	h.top->bupd_br_taken  = 1;
+	h.top->bupd_br_target = 0x0000C320u;
+	h.top->bupd_next_pc   = 0x0000C320u;
+	h.tick();
+	h.clear_bupd();
+	h.tick();
+	h.tick();
+
+	// Disable L1I (ic_enable = 0): 0x0000C300 MUST NOT fold and 0x0000C304 MUST be fetched!
+	h.top->ic_enable   = 0;
+	h.top->redir_valid = 1;
+	h.top->redir_pc    = 0x0000C300u;
+	h.tick();
+	h.top->redir_valid = 0;
+
+	bool ice0_saw_c300 = false, ice0_saw_c304 = false;
+	for (int c = 0; c < 40 && !(ice0_saw_c300 && ice0_saw_c304); c++) {
+		if (h.top->rf_ex_valid) {
+			if (h.top->rf_ex_pc == 0x0000C300u) {
+				assert(h.top->rf_ex_fold == 0);
+				ice0_saw_c300 = true;
+			} else if (h.top->rf_ex_pc == 0x0000C304u) {
+				assert(h.top->rf_ex_insn == enc_b(0x1C, false));
+				ice0_saw_c304 = true;
+			}
+		}
+		h.tick();
+	}
+	assert(ice0_saw_c300 && ice0_saw_c304);
+
+	// Re-enable L1I (ic_enable = 1), switch page WIMG to cache-inhibited (0x4): MUST NOT fold!
+	h.top->ic_enable = 1;
+	h.map_page(0x0000C000u, 0x0000C000u, 0x4, 0);
+	h.top->redir_valid = 1;
+	h.top->redir_pc    = 0x0000C300u;
+	h.tick();
+	h.top->redir_valid = 0;
+
+	bool wimg_i_unfolded = false;
+	for (int c = 0; c < 30; c++) {
+		if (h.top->rf_ex_valid && h.top->rf_ex_pc == 0x0000C300u) {
+			assert(h.top->rf_ex_fold == 0);
+			wimg_i_unfolded = true;
+			break;
+		}
+		h.tick();
+	}
+	assert(wimg_i_unfolded);
+
+	// Restore cacheable WIMG=0x2: fold is active again until DMA write snoop steps fold_epoch!
+	h.map_page(0x0000C000u, 0x0000C000u, 0x2, 0);
+	h.top->redir_valid = 1;
+	h.top->redir_pc    = 0x0000C300u;
+	h.tick();
+	h.top->redir_valid = 0;
+
+	bool cached_folded = false;
+	for (int c = 0; c < 30; c++) {
+		if (h.top->rf_ex_valid && h.top->rf_ex_pc == 0x0000C300u) {
+			assert(h.top->rf_ex_fold == 1 && h.top->rf_ex_pred_pc == 0x0000C320u);
+			cached_folded = true;
+			break;
+		}
+		h.tick();
+	}
+	assert(cached_folded);
+
+	// Inject DMA write snoop to an unrelated line (evicted-from-L1I scenario): MUST step fold_epoch!
+	h.top->snoop_req  = 1;
+	h.top->snoop_we   = 1;
+	h.top->snoop_addr = 0x0000C800u >> 5;
+	int sguard = 0;
+	while (!h.top->snoop_ack) { h.tick(); assert(++sguard < 20); }
+	h.tick();
+	h.top->snoop_req = 0;
+	h.tick();
+
+	h.top->redir_valid = 1;
+	h.top->redir_pc    = 0x0000C300u;
+	h.tick();
+	h.top->redir_valid = 0;
+
+	bool post_dma_snoop_unfolded = false;
+	for (int c = 0; c < 30; c++) {
+		if (h.top->rf_ex_valid && h.top->rf_ex_pc == 0x0000C300u) {
+			assert(h.top->rf_ex_fold == 0);
+			post_dma_snoop_unfolded = true;
+			break;
+		}
+		h.tick();
+	}
+	assert(post_dma_snoop_unfolded);
+	std::printf("  PASS: cf target-grafting immunity, duplicate-way isolation, uncached fold gate & DMA snoop epoch verified.\n");
+}
+
 int main(int argc, char** argv) {
 	Verilated::commandArgs(argc, argv);
 	FeHarness h;
@@ -1863,6 +2278,7 @@ int main(int argc, char** argv) {
 	test_directed_audit_regressions(h);
 	test_itlb_miss_l1i_hit_and_synonym_parity_matrix(h);
 	test_ile0_le1_fold_mode_isolation(h);
+	test_btb_cf_target_graft_way_isolation_and_uncached_fold(h);
 
 	std::printf("\nALL PPC604 FRONT-END TESTS PASSED CLEANLY (%llu cycles).\n",
 	            (unsigned long long)h.cyc);
