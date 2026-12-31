@@ -96,12 +96,12 @@ logic [1:0] cur;
 logic [31:0] seek_cnt;
 logic [1:0]  seek_drv;
 localparam int unsigned MS = CLK_HZ / 1000;
+logic [7:0] spec1, spec2, config_r, precomp, perp;
 wire  [7:0]  srt_ms = 8'd16 - {4'd0, spec1[7:4]};
 function automatic logic [31:0] seek_clocks(input logic [7:0] steps);
 	// at least one step time, so the quickest seek still outlasts a driver's return to its wait
 	seek_clocks = 32'(steps == 8'd0 ? 8'd1 : steps) * 32'(srt_ms) * MS;
 endfunction
-logic [7:0] spec1, spec2, config_r, precomp, perp;
 logic       lock;
 logic       dchg;                     // the disk change line
 

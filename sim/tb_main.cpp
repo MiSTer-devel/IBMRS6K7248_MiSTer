@@ -40,16 +40,56 @@ typedef VIBMRS6K7248_system Top;
 #include <string>
 #include <vector>
 
-static const uint32_t MEM_BYTES = 128u << 20;
-static const uint32_t ROM_AT    = 31;                 // 4 MB units: the top 4 MB of 128
-static std::vector<uint8_t> mem(MEM_BYTES, 0);
-static std::vector<uint64_t> ddr(4u << 17, 0);         // DDR3 from 3000_0000: the S3's VRAM (4 MB reserved)
-static const uint32_t DDR_BASE = 0x06000000;            // in 64-bit words (IBMRS6K7248_s3video)
+// HPS DDR3 memory map (in 64-bit word addresses, byte_addr = word_addr << 3):
+//   0x03FE0000 (0x1FF0_0000,  64 KB): PCnet mailbox (IBMRS6K7248_enetbox)
+//   0x04800000 (0x2400_0000,   2 MB): S3 Vision864 VRAM (IBMRS6K7248_s3video)
+//   0x04880000 (0x2440_0000,   1 MB): Carolina System ROM (IBMRS6K7248_l2cache)
+//   0x06000000 (0x3000_0000, 256 MB): Carolina Main RAM (IBMRS6K7248_l2cache)
+static const uint32_t MEM_BYTES     = 256u << 20;
+static const uint32_t ENET_DDR_BASE = 0x03FE0000u;
+static const uint32_t ENET_WORDS    = (64u << 10) / 8;
+static const uint32_t S3_DDR_BASE   = 0x04800000u;
+static const uint32_t S3_WORDS      = (2u << 20) / 8;
+static const uint32_t ROM_DDR_BASE  = 0x04880000u;
+static const uint32_t ROM_WORDS     = (1u << 20) / 8;
+static const uint32_t RAM_DDR_BASE  = 0x06000000u;
+static const uint32_t RAM_WORDS     = (256u << 20) / 8;
 
-static uint32_t rd32(uint32_t a) {
-	return (uint32_t(mem[a]) << 24) | (uint32_t(mem[a + 1]) << 16) | (uint32_t(mem[a + 2]) << 8) | mem[a + 3];
+static std::vector<uint64_t> ddr_enet(ENET_WORDS, 0);
+static std::vector<uint64_t> ddr_vram(S3_WORDS, 0);
+static std::vector<uint64_t> ddr_rom(ROM_WORDS, ~0ull);
+static std::vector<uint64_t> ddr_ram(RAM_WORDS, 0);
+
+static uint64_t* ddr_word_ptr(uint32_t waddr) {
+	if (waddr >= RAM_DDR_BASE && waddr < RAM_DDR_BASE + RAM_WORDS)   return &ddr_ram[waddr - RAM_DDR_BASE];
+	if (waddr >= ROM_DDR_BASE && waddr < ROM_DDR_BASE + ROM_WORDS)   return &ddr_rom[waddr - ROM_DDR_BASE];
+	if (waddr >= S3_DDR_BASE && waddr < S3_DDR_BASE + S3_WORDS)      return &ddr_vram[waddr - S3_DDR_BASE];
+	if (waddr >= ENET_DDR_BASE && waddr < ENET_DDR_BASE + ENET_WORDS) return &ddr_enet[waddr - ENET_DDR_BASE];
+	return nullptr;
 }
-static void wr8(uint32_t a, uint8_t v) { mem[a] = v; }
+
+static uint8_t rd8_vec(const std::vector<uint64_t>& v, uint32_t a) {
+	return uint8_t((v[a >> 3] >> (8 * (a & 7))) & 0xFFu);
+}
+
+static void wr8_vec(std::vector<uint64_t>& v, uint32_t a, uint8_t b) {
+	uint64_t sh = 8u * (a & 7u);
+	v[a >> 3] = (v[a >> 3] & ~(0xFFull << sh)) | (uint64_t(b) << sh);
+}
+
+static uint32_t rd32_ram(uint32_t a) {
+	return (uint32_t(rd8_vec(ddr_ram, a)) << 24) |
+	       (uint32_t(rd8_vec(ddr_ram, a + 1)) << 16) |
+	       (uint32_t(rd8_vec(ddr_ram, a + 2)) << 8) |
+	       uint32_t(rd8_vec(ddr_ram, a + 3));
+}
+
+static uint32_t rd32_rom(uint32_t a) {
+	return (uint32_t(rd8_vec(ddr_rom, a)) << 24) |
+	       (uint32_t(rd8_vec(ddr_rom, a + 1)) << 16) |
+	       (uint32_t(rd8_vec(ddr_rom, a + 2)) << 8) |
+	       uint32_t(rd8_vec(ddr_rom, a + 3));
+}
 
 // the SCSI devices' images, served as hps_io serves its block devices: slot 0 disk ID 0,
 // 1 disk ID 1, 2 the CD-ROM (ID 3). Reads come from the file; writes go to a copy in memory
@@ -80,7 +120,7 @@ struct StubInfo { uint64_t reads = 0, writes = 0; uint32_t first_pc = 0; uint32_
 static void usage() {
 	printf("machine_tb --rom FILE [--ram MB] [--cycles N] [--instr N] [--io] [--pcs N] [--stall N]\n"
 	       "  --rom FILE   the ROM image (512 KB: the flash at FFF00000, FFF80000 empty)\n"
-	       "  --ram MB     installed RAM, as SIMM pairs: 8 16 24 32 48 56 64 96 112 (default 32)\n"
+	       "  --ram MB     installed RAM, as SIMM pairs: 8 16 24 32 48 56 64 96 112 128 160 192 (default 32)\n"
 	       "  --planar ID  the planar ID at port 0852 (default 0xF5, a 7248-100; F0-F3 a Power Series 830/850)\n"
 	       "  --watch PC   report when PC (hex) first retires (FFF10100 and 8398, main_control, always)\n"
 	       "  --beat N     every N clocks, a line with the instructions retired, the PC and the last progress code (default 20,000,000; 0 none)\n"
@@ -109,7 +149,8 @@ static void usage() {
 	       "  --keys FIFO  type while it runs: each line written to FIFO (mkfifo; e.g. echo 'dir a:' > FIFO) is typed and\n"
 	       "               Enter pressed; a line that is a key's name (F1-F12 ESC ENTER BKSP TAB UP DOWN LEFT RIGHT) or #CODE\n"
 	       "               (set 2, hex; #eCODE extended) presses that key alone. With --frame FILE to watch the screen\n"
-	       "  --cpu-mhz A --mem-mhz B  the two clocks at their own rates, as on the board (70 and 100); default both one clock\n"
+	       "  --cpu-mhz A --bus-mhz B --mem-mhz C  run CPU, planar bus (60 MHz), and memory clocks asynchronously; default one clock\n"
+	       "  --pause-every N  toggle pll_pause_req every N clocks and verify 4-phase pll_pause_ack handshake\n"
 	       "  --com1-at CLOCK:BYTE     a byte (hex) into COM1 at that clock, at the bench's line rate (16 clocks a bit); repeatable\n"
 	       "  --stall N    stop when no new PC was retired in the last N instructions (default 2,000,000; 0 never)\n");
 }
@@ -128,7 +169,8 @@ int main(int argc, char** argv) {
 	// the SIMM pairs for each size (3 bits a pair, pair 0 lowest: 1 8 MB, 2 16, 3 32, 4 64)
 	static const struct { unsigned mb, cfg; } simm_sets[] = {
 		{8, 1}, {16, 2}, {24, 2 | 1 << 3}, {32, 3}, {48, 3 | 2 << 3}, {56, 3 | 2 << 3 | 1 << 6},
-		{64, 4}, {96, 4 | 3 << 3}, {112, 4 | 3 << 3 | 2 << 6}};
+		{64, 4}, {96, 4 | 3 << 3}, {112, 4 | 3 << 3 | 2 << 6},
+		{128, 4 | 4 << 3}, {160, 4 | 4 << 3 | 3 << 6}, {192, 4 | 4 << 3 | 4 << 6}};
 	uint64_t max_cycles = 50000000, max_instr = 0, stall_lim = 2000000;
 	bool io_print = false, post_print = true;
 	std::string fd_path;                               // --floppy
@@ -142,7 +184,9 @@ int main(int argc, char** argv) {
 	struct Ring { uint32_t pc, insn, msr; uint64_t cycle; };
 	std::vector<Ring> ring(512);                       // the last 512 instructions retired, printed at the end
 	size_t ring_n = 0;
-	unsigned cpu_mhz = 0, mem_mhz = 0;               // 0: the two clocks as one
+	unsigned cpu_mhz = 0, bus_mhz = 0, mem_mhz = 0;  // 0: clocks stepped together
+	uint64_t pause_every = 0;                      // --pause-every N: stress pll_pause_req -> pll_pause_ack
+	bool upload_rom = false;                       // --upload-rom: stream ROM through top->up_wr port
 	struct KeyAt { uint64_t clock; unsigned code; bool ext; uint64_t hold = 300000; };
 	std::vector<KeyAt> keys;                      // --key-at
 	struct ByteAt { uint64_t clock; unsigned byte; };
@@ -209,7 +253,10 @@ int main(int argc, char** argv) {
 		else if (a == "--daddr-from") daddr_from = strtoull(next(), nullptr, 0);
 		else if (a == "--exc-from") exc_from = strtoull(next(), nullptr, 0);
 		else if (a == "--cpu-mhz") cpu_mhz = unsigned(strtoul(next(), nullptr, 0));
+		else if (a == "--bus-mhz") bus_mhz = unsigned(strtoul(next(), nullptr, 0));
 		else if (a == "--mem-mhz") mem_mhz = unsigned(strtoul(next(), nullptr, 0));
+		else if (a == "--pause-every") pause_every = strtoull(next(), nullptr, 0);
+		else if (a == "--upload-rom") upload_rom = true;
 		else if (a == "--key-at") {
 			std::string v = next();
 			size_t c = v.find(':');
@@ -237,9 +284,12 @@ int main(int argc, char** argv) {
 		fprintf(stderr, "ROM is %zu bytes; expected 512 KB or 1 MB\n", rom_len);
 		return 1;
 	}
-	memcpy(&mem[ROM_AT << 22], rom.data(), rom_len);
-	printf("ROM %s, %zu KB; RAM %u MB; reset vector word %08X\n", rom_path, rom_len >> 10, ram_mb,
-	       rd32((ROM_AT << 22) + 0x100));
+	if (!upload_rom) {
+		for (size_t i = 0; i < rom_len; i++) wr8_vec(ddr_rom, uint32_t(i), rom[i]);
+	}
+	uint32_t rst_vec_w = (uint32_t(rom[0x100]) << 24) | (uint32_t(rom[0x101]) << 16) |
+	                     (uint32_t(rom[0x102]) << 8) | uint32_t(rom[0x103]);
+	printf("ROM %s, %zu KB; RAM %u MB; reset vector word %08X\n", rom_path, rom_len >> 10, ram_mb, rst_vec_w);
 
 	FILE* com1_raw = com1_path ? fopen(com1_path, "wb") : nullptr;
 	auto* top = new Top;
@@ -254,12 +304,17 @@ int main(int argc, char** argv) {
 	top->rtc_set = 0;
 	// the RTC starts at 2026-10-17 12:00:00, a Saturday (hps_io's RTC: BCD seconds, minutes, hours, date, month, year; weekday 0-6 from Sunday)
 	top->rtc_time = (0x00ull) | (0x00ull << 8) | (0x12ull << 16) | (0x17ull << 24) | (0x10ull << 32) | (0x26ull << 40) | (0x06ull << 48);
-	top->rom_at   = ROM_AT;
 	top->rom_512k = rom_len == 512u * 1024;
 	top->com1_rxd = 1;
 	top->com1_cts_n = 0;
 #ifndef SDRAM_CHIP
-	top->b_ack = 0;
+	top->up_wr = 0;
+	top->up_addr = 0;
+	top->up_data = 0;
+	top->ddr_busy = 0;
+	top->ddr_dout = 0;
+	top->ddr_dout_ready = 0;
+	top->net_on = 0;
 #endif
 	// the SCSI images
 	for (int n = 0; n < 3; n++) {
@@ -287,17 +342,18 @@ int main(int argc, char** argv) {
 	sdram_chip::Chip chip(10.0);                           // the memory clock's 10 ns
 	long sd_clocks = 0;
 #else
+	top->reset_bus = 1;
 	top->reset_b = 1;
+	top->reset_mem = 1;
+	top->pll_pause_req = 0;
 #endif
 
-	// the memory: a request is answered LAT clocks after it is seen
-	// (--lat: its latency changes how long the machine waits, not what it does)
-	int  mem_wait = -1;
-	uint32_t rd_addr = 0, rd_left = 0; int rd_wait = 0;     // DDR3: the read burst being answered
+	// HPS DDR3 Avalon-MM burst responder (supports multi-beat read & write bursts)
+	uint32_t rd_addr = 0, rd_left = 0; int rd_wait = 0;
+	uint32_t wr_addr = 0, wr_left = 0;
 	std::vector<uint8_t> frame(1600 * 1200 * 3, 0);        // the picture
 	uint32_t fx = 0, fy = 0, fw = 0, fh = 0; uint64_t frames = 0;
 	bool was_de = false, was_vs = false;
-	bool ack_now = false;
 
 	std::map<uint32_t, StubInfo> stubs;
 	uint64_t instr = 0, cycle = 0, since_new = 0;
@@ -327,35 +383,128 @@ int main(int argc, char** argv) {
 	if (fst_path) { fprintf(stderr, "--fst needs a make TRACE=1 build\n"); return 2; }
 #endif
 	uint64_t tcycle = 0;
-	// --cpu-mhz/--mem-mhz: the memory clock's edges happen at their own times between the CPU
-	// clock's (half periods in picoseconds); a cycle is still one CPU clock
-	const bool two_clocks = cpu_mhz && mem_mhz && cpu_mhz != mem_mhz;
-	const uint64_t ha = two_clocks ? 500000ull / cpu_mhz : 0, hb = two_clocks ? 500000ull / mem_mhz : 0;
-	uint64_t ta = 0, tb = 0;                                // the time of the next edge of each
-	auto mem_edges_until = [&](uint64_t t) {                // the memory clock's edges up to time t
-		while (tb <= t) {
-			top->clk_b = !top->clk_b;
+	// --cpu-mhz/--bus-mhz/--mem-mhz: step clk, clk_bus, and clk_b in picosecond order
+	const bool multi_clock = (cpu_mhz != 0) || (bus_mhz != 0) || (mem_mhz != 0);
+	const unsigned eff_cpu = cpu_mhz ? cpu_mhz : 109;
+	const unsigned eff_bus = bus_mhz ? bus_mhz : 60;
+	const unsigned eff_mem = mem_mhz ? mem_mhz : 100;
+	const uint64_t ha = multi_clock ? 500000ull / eff_cpu : 0;
+	const uint64_t hu = multi_clock ? 500000ull / eff_bus : 0;
+	const uint64_t hb = multi_clock ? 500000ull / eff_mem : 0;
+	uint64_t ta = 0, tu = 0, tb = 0;                        // next edge timestamps (ps)
+	bool io_seen_on_bus = false;
+	auto check_io_event = [&]() {
+		if (top->io_ev) {
+			io_count++;
+			uint32_t a = top->io_addr;
+			uint8_t be = top->io_be;
+			bool we = top->io_we;
+			if (io_print && a >= io_lo && a <= io_hi)
+				printf("  io %s %08X be %X %08X%s  (pc %08X lr %08X instr %llu)\n", we ? "W" : "R", a, be,
+				       we ? uint32_t(top->io_wdata) : uint32_t(top->io_rdata), top->io_stub ? "  stub" : "", last_pc,
+				       uint32_t(top->trace_lr), (unsigned long long)instr);
+			if (we && (a & ~3u) == 0x800003F8 && (be & 8) && !(lcr & 0x80)) {
+				char c = char(top->io_wdata >> 24);
+				if (com1_raw) { fputc(c, com1_raw); fflush(com1_raw); }
+				if (c == '\n' || line.size() > 200) { printf("COM1| %s\n", line.c_str()); line.clear(); }
+				else if (c != '\r') line += (c >= 32 && c < 127) ? c : '.';
+			}
+			if (we && (a & ~3u) == 0x800003F8 && (be & 1)) lcr = top->io_wdata & 0xFF;
+			if (we && a == 0x80000680 && be == 0xF) {
+				unsigned code = (top->io_wdata >> 24) & 0xFF;
+				uint32_t w = top->io_wdata;
+				uint32_t word = (w >> 24) | ((w >> 8) & 0xFF00) | ((w << 8) & 0xFF0000) | (w << 24);
+				if (post_print) {
+					if (word >> 8) printf("  progress %02X  (pc %08X, instr %llu; word %08X)\n", code, last_pc, (unsigned long long)instr, word);
+					else printf("  progress %02X  (pc %08X, instr %llu)\n", code, last_pc, (unsigned long long)instr);
+				}
+				post_last = code;
+				post_count++;
+			}
+			if (top->io_stub) {
+				uint32_t ba = a;
+				for (int b = 0; b < 4; b++) if (be & (8 >> b)) { ba = a + b; break; }
+				auto& s = stubs[ba];
+				if (s.reads + s.writes == 0) s.first_pc = last_pc;
+				if (we) { s.writes++; s.last_wdata = top->io_wdata; } else { s.reads++; s.last_rdata = top->io_rdata; }
+			}
+		}
+	};
+#ifndef SDRAM_CHIP
+	auto prep_mem_edge = [&]() {
+		top->ddr_busy = 0;
+		top->ddr_dout_ready = 0;
+		if (rd_left && rd_wait == 0) {
+			const uint64_t* p = ddr_word_ptr(rd_addr);
+			top->ddr_dout = p ? *p : ~0ull;
+			top->ddr_dout_ready = 1;
+			rd_addr++; rd_left--;
+		}
+		else if (rd_left) rd_wait--;
+	};
+	auto post_mem_edge = [&]() {
+		if (top->ddr_rd && !top->ddr_busy && !rd_left) {
+			rd_addr = top->ddr_addr;
+			rd_left = top->ddr_burstcnt;
+			rd_wait = (lat > 1) ? (lat - 1) : 0;
+		}
+		if (top->ddr_we && !top->ddr_busy) {
+			if (wr_left == 0) {
+				wr_addr = uint32_t(top->ddr_addr);
+				wr_left = uint32_t(top->ddr_burstcnt);
+			}
+			uint64_t* p = ddr_word_ptr(wr_addr);
+			if (p) {
+				for (int b = 0; b < 8; b++)
+					if (top->ddr_be & (1 << b))
+						*p = (*p & ~(0xFFull << (8 * b))) | (uint64_t(top->ddr_din) & (0xFFull << (8 * b)));
+			}
+			wr_addr++;
+			if (wr_left > 0) wr_left--;
+		}
+	};
+#endif
+	auto aux_edges_until = [&](uint64_t t) {
+		while (tu <= t || tb <= t) {
+			bool do_u = (tu <= t) && (tu <= tb);
+			bool do_b = (tb <= t) && (tb <= tu);
+			bool b_rising = do_b && !top->clk_b;
+#ifndef SDRAM_CHIP
+			if (b_rising && !top->reset_mem) prep_mem_edge();
+			if (do_u) top->clk_bus = !top->clk_bus;
+#endif
+			if (do_b) top->clk_b = !top->clk_b;
 			top->eval();
+#ifndef SDRAM_CHIP
+			if (b_rising && !top->reset_mem) post_mem_edge();
+			if (do_u && top->clk_bus && !top->reset_bus) check_io_event();
+#endif
 #ifdef SDRAM_CHIP
-			if (!top->clk_b) {                                // the SDRAM's rising edge
+			if (do_b && !top->clk_b) {
 				bool drv; uint16_t dq;
 				chip.edge(sd_clocks++, top->SDRAM_nCS, top->SDRAM_nRAS, top->SDRAM_nCAS, top->SDRAM_nWE, top->SDRAM_BA,
-				          top->SDRAM_A, (top->SDRAM_A >> 11) & 3 /* the board: DQMH, DQML on A12, A11 */, top->dq_oe, top->dq_out, drv, dq);
+				          top->SDRAM_A, (top->SDRAM_A >> 11) & 3, top->dq_oe, top->dq_out, drv, dq);
 				top->dq_in = dq;
 				top->eval();
 			}
 #endif
-			tb += hb;
+			if (do_u) tu += hu;
+			if (do_b) tb += hb;
 		}
 	};
 	auto tick = [&]() {
-		if (two_clocks) {
-			ta += ha; mem_edges_until(ta); top->clk = 0; top->eval();
-			ta += ha; mem_edges_until(ta); top->clk = 1; top->eval();
+		if (multi_clock) {
+			ta += ha; aux_edges_until(ta); top->clk = 0; top->eval();
+			ta += ha; aux_edges_until(ta); top->clk = 1; top->eval();
+			io_seen_on_bus = true;
 			tcycle++;
 			return;
 		}
-		top->clk = 0; top->clk_b = 0; top->eval();
+		top->clk = 0;
+#ifndef SDRAM_CHIP
+		top->clk_bus = 0;
+#endif
+		top->clk_b = 0; top->eval();
 #ifdef SDRAM_CHIP
 		{	// the SDRAM's rising edge (its clock is the controller's inverted)
 			bool drv; uint16_t dq;
@@ -368,7 +517,12 @@ int main(int argc, char** argv) {
 #if VM_TRACE
 		if (tfp && tcycle >= fst_from && tcycle <= fst_to) tfp->dump(2 * tcycle);
 #endif
-		top->clk = 1; top->clk_b = 1; top->eval();
+		top->clk = 1;
+#ifndef SDRAM_CHIP
+		top->clk_bus = 1;
+#endif
+		top->clk_b = 1; top->eval();
+		io_seen_on_bus = false;
 #if VM_TRACE
 		if (tfp && tcycle >= fst_from && tcycle <= fst_to) tfp->dump(2 * tcycle + 1);
 #endif
@@ -379,9 +533,12 @@ int main(int argc, char** argv) {
 	auto snap = [&](auto& f) {
 		f(&cycle, sizeof cycle); f(&instr, sizeof instr); f(&last_pc, sizeof last_pc); f(&lcr, sizeof lcr);
 		f(&post_last, sizeof post_last); f(&post_count, sizeof post_count); f(&io_count, sizeof io_count);
-		f(&mem_wait, sizeof mem_wait); f(&ack_now, sizeof ack_now); f(&tcycle, sizeof tcycle);
-		f(mem.data(), mem.size());
-		f(ddr.data(), ddr.size() * 8);
+		f(&rd_addr, sizeof rd_addr); f(&rd_left, sizeof rd_left); f(&rd_wait, sizeof rd_wait);
+		f(&wr_addr, sizeof wr_addr); f(&wr_left, sizeof wr_left); f(&tcycle, sizeof tcycle);
+		f(ddr_enet.data(), ddr_enet.size() * 8);
+		f(ddr_vram.data(), ddr_vram.size() * 8);
+		f(ddr_rom.data(), ddr_rom.size() * 8);
+		f(ddr_ram.data(), size_t(ram_mb) << 20);
 	};
 	uint64_t cycle0 = 0;
 	if (restore_path) {
@@ -397,7 +554,6 @@ int main(int argc, char** argv) {
 		// snapshot made without a CD gave every ID a selection timeout, 2026-10-17)
 		top->img_present = (images[0].f ? 1 : 0) | (images[1].f ? 2 : 0) | (images[2].f ? 4 : 0);
 		for (int n = 0; n < 3; n++) top->img_blocks[n] = uint32_t(images[n].blocks);
-		top->rom_at = ROM_AT;
 		top->rom_512k = rom_len == 512u * 1024;
 		printf("  images present %d\n", top->img_present);
 		printf("restored %s: clock %llu, %llu instructions, pc %08X\n", restore_path,
@@ -415,7 +571,7 @@ int main(int argc, char** argv) {
 		if (!top->ready) { fprintf(stderr, "the SDRAM controller never became ready\n"); return 1; }
 		for (size_t i = 0; i < rom_len; i++) {
 			while (top->up_busy) tick();
-			top->up_wr = 1; top->up_addr = (ROM_AT << 22) + uint32_t(i); top->up_data = rom[i];
+			top->up_wr = 1; top->up_addr = uint32_t(i); top->up_data = rom[i];
 			tick();
 			top->up_wr = 0;
 			tick();
@@ -424,7 +580,31 @@ int main(int argc, char** argv) {
 		printf("SDRAM model: ready after %ld clocks, the ROM uploaded (%d protocol errors so far)\n", sd_clocks, sdram_chip::errors);
 		top->reset = 0;
 #else
+		top->reset_mem = 0;
+		if (upload_rom) {
+			auto step_mem_clk = [&]() {
+				if (!multi_clock) {
+					prep_mem_edge();
+					tick();
+					post_mem_edge();
+					return;
+				}
+				if (top->clk_b) aux_edges_until(tb);
+				aux_edges_until(tb);
+				while (ta < tb) { top->clk = !top->clk; top->eval(); ta += ha; }
+			};
+			for (size_t i = 0; i < rom_len; i++) {
+				while (top->up_busy) step_mem_clk();
+				top->up_wr   = 1;
+				top->up_addr = uint32_t(i);
+				top->up_data = rom[i];
+				step_mem_clk();
+				top->up_wr   = 0;
+			}
+			for (int i = 0; i < 64; i++) step_mem_clk();
+		}
 		top->reset = 0;
+		top->reset_bus = 0;
 		top->reset_b = 0;
 #endif
 	}
@@ -465,8 +645,42 @@ int main(int argc, char** argv) {
 		if (keys_fd < 0) { fprintf(stderr, "cannot open %s (mkfifo it first)\n", keys_path); return 1; }
 		printf("  keys from %s\n", keys_path);
 	}
+	uint64_t pause_ok = 0;
+	int pause_st = 0;   // 0=idle, 1=wait ack=1, 2=hold, 3=wait ack=0
+	int pause_timer = 0;
 	for (cycle = cycle0; cycle < max_cycles; cycle++) {
 		if (stop_req) { why = "a signal"; break; }
+#ifndef SDRAM_CHIP
+		if (pause_every) {
+			if (pause_st == 0 && cycle > 0 && (cycle % pause_every == 0)) {
+				top->pll_pause_req = 1;
+				pause_st = 1;
+				pause_timer = 0;
+			} else if (pause_st == 1) {
+				if (top->pll_pause_ack) { pause_st = 2; pause_timer = 24; }
+				else if (++pause_timer > 4000) {
+					fprintf(stderr, "FAIL: pll_pause_ack timeout (assert) at clock %llu\n", (unsigned long long)cycle);
+					return 1;
+				}
+			} else if (pause_st == 2) {
+				if (!top->pll_pause_ack) {
+					fprintf(stderr, "FAIL: pll_pause_ack dropped while pll_pause_req=1 at clock %llu\n", (unsigned long long)cycle);
+					return 1;
+				}
+				if (--pause_timer <= 0) {
+					top->pll_pause_req = 0;
+					pause_st = 3;
+					pause_timer = 0;
+				}
+			} else if (pause_st == 3) {
+				if (!top->pll_pause_ack) { pause_st = 0; pause_ok++; }
+				else if (++pause_timer > 4000) {
+					fprintf(stderr, "FAIL: pll_pause_ack timeout (release) at clock %llu\n", (unsigned long long)cycle);
+					return 1;
+				}
+			}
+		}
+#endif
 		// --keys: every 1M clocks, the FIFO's whole lines as keys, 600,000 clocks apart (a shifted one with the
 		// left shift held around it)
 		if (keys_fd >= 0 && cycle % 1000000 == 0) {
@@ -593,54 +807,12 @@ int main(int argc, char** argv) {
 			}
 		}
 #ifndef SDRAM_CHIP
-		// the memory side, before the edge: set ack/rdata for this edge
-		if (ack_now) { top->b_ack = 0; ack_now = false; }
-		else if (top->b_req) {
-			if (mem_wait < 0) mem_wait = lat;
-			else if (mem_wait == 0) {
-				uint32_t a = uint32_t(top->b_addr) << 2;
-				if (a >= MEM_BYTES) a &= MEM_BYTES - 1;
-				if (top->b_line) {
-					a &= ~31u;
-					for (int w = 0; w < 8; w++) {
-						if (top->b_we) {
-							uint32_t v = top->b_wdata[7 - w];
-							for (int b = 0; b < 4; b++) wr8(a + 4 * w + b, v >> (24 - 8 * b));
-						} else top->b_rdata[7 - w] = rd32(a + 4 * w);
-					}
-				} else {
-					if (top->b_we) {
-						uint32_t v = top->b_wdata[0];
-						for (int b = 0; b < 4; b++) if (top->b_be & (8 >> b)) wr8(a + b, v >> (24 - 8 * b));
-					} else {
-						for (int w = 0; w < 8; w++) top->b_rdata[w] = 0;
-						top->b_rdata[0] = rd32(a);
-					}
-				}
-				top->b_ack = 1;
-				ack_now = true;
-				mem_wait = -1;
-			} else mem_wait--;
-		}
+		if (!multi_clock) prep_mem_edge();
 #endif
-		// DDR3 (the S3's VRAM): a read burst answered a beat a clock after 4 clocks; writes at once
-		top->ddr_busy = 0;
-		top->ddr_dout_ready = 0;
-		if (rd_left && rd_wait == 0) {
-			uint32_t w = rd_addr - DDR_BASE;
-			top->ddr_dout = (w < ddr.size()) ? ddr[w] : ~0ull;
-			top->ddr_dout_ready = 1;
-			rd_addr++; rd_left--;
-		}
-		else if (rd_left) rd_wait--;
 		tick();
-		if (top->ddr_rd && !rd_left) { rd_addr = top->ddr_addr; rd_left = top->ddr_burstcnt; rd_wait = 4; }
-		if (top->ddr_we) {
-			uint32_t w = uint32_t(top->ddr_addr) - DDR_BASE;
-			if (w < ddr.size())
-				for (int b = 0; b < 8; b++)
-					if (top->ddr_be & (1 << b)) ddr[w] = (ddr[w] & ~(0xFFull << (8 * b))) | (uint64_t(top->ddr_din) & (0xFFull << (8 * b)));
-		}
+#ifndef SDRAM_CHIP
+		if (!multi_clock) post_mem_edge();
+#endif
 		// the picture: the visible pixels into a frame, saved at each vertical sync
 		if (top->vid_ce) {
 			bool de = !top->vid_hblank && !top->vid_vblank;
@@ -716,8 +888,8 @@ int main(int argc, char** argv) {
 				}
 			}
 			// the instruction word from the bench's memory (trace_insn is per retire group, not per instruction)
-			if (pc < MEM_BYTES - 4) prev_insn = rd32(pc);
-			else if (pc >= 0xFFF00000u) prev_insn = rd32((ROM_AT << 22) + (pc - 0xFFF00000u));
+			if (pc < MEM_BYTES - 4) prev_insn = rd32_ram(pc);
+			else if (pc >= 0xFFF00000u) prev_insn = rd32_rom(pc - 0xFFF00000u);
 			else prev_insn = 0;
 			prev_pc = pc;
 			ring[ring_n++ % ring.size()] = {pc, prev_insn, uint32_t(top->trace_msr), cycle};
@@ -732,45 +904,7 @@ int main(int argc, char** argv) {
 		if (hang_lim && instr && cycle - last_retire > hang_lim) { why = "nothing retired for the hang limit"; break; }
 		if (top->trace_dreq && instr < daddr_print && instr >= daddr_from)
 			printf("D %c %08X  (pc %08X, instr %llu)\n", top->trace_dwe ? 'W' : 'R', uint32_t(top->trace_daddr) << 2, last_pc, (unsigned long long)instr);
-		if (top->io_ev) {
-			io_count++;
-			uint32_t a = top->io_addr;
-			uint8_t be = top->io_be;
-			bool we = top->io_we;
-			if (io_print && a >= io_lo && a <= io_hi)
-				printf("  io %s %08X be %X %08X%s  (pc %08X lr %08X instr %llu)\n", we ? "W" : "R", a, be,
-				       we ? uint32_t(top->io_wdata) : uint32_t(top->io_rdata), top->io_stub ? "  stub" : "", last_pc,
-				       uint32_t(top->trace_lr), (unsigned long long)instr);
-			// COM1: the byte written to THR, LCR followed for DLAB
-			if (we && (a & ~3u) == 0x800003F8 && (be & 8) && !(lcr & 0x80)) {
-				char c = char(top->io_wdata >> 24);
-				if (com1_raw) { fputc(c, com1_raw); fflush(com1_raw); }
-				if (c == '\n' || line.size() > 200) { printf("COM1| %s\n", line.c_str()); line.clear(); }
-				else if (c != '\r') line += (c >= 32 && c < 127) ? c : '.';
-			}
-			if (we && (a & ~3u) == 0x800003F8 && (be & 1)) lcr = top->io_wdata & 0xFF;   // 3FB
-			// the firmware's progress codes: every step writes a little-endian word 000x00nn to
-			// 680 (the assembly also writes nn to 8C0, the C code only to 680)
-			if (we && a == 0x80000680 && be == 0xF) {
-				unsigned code = (top->io_wdata >> 24) & 0xFF;
-				uint32_t w = top->io_wdata;
-				uint32_t word = (w >> 24) | ((w >> 8) & 0xFF00) | ((w << 8) & 0xFF0000) | (w << 24);   // little-endian
-				if (post_print) {
-					if (word >> 8) printf("  progress %02X  (pc %08X, instr %llu; word %08X)\n", code, last_pc, (unsigned long long)instr, word);
-					else printf("  progress %02X  (pc %08X, instr %llu)\n", code, last_pc, (unsigned long long)instr);
-				}
-				post_last = code;
-				post_count++;
-			}
-			if (top->io_stub) {
-				// the byte address of the first enabled lane
-				uint32_t ba = a;
-				for (int b = 0; b < 4; b++) if (be & (8 >> b)) { ba = a + b; break; }
-				auto& s = stubs[ba];
-				if (s.reads + s.writes == 0) s.first_pc = last_pc;
-				if (we) { s.writes++; s.last_wdata = top->io_wdata; } else { s.reads++; s.last_rdata = top->io_rdata; }
-			}
-		}
+		if (!io_seen_on_bus) check_io_event();
 	}
 	if (!line.empty()) printf("COM1| %s\n", line.c_str());
 
@@ -778,6 +912,7 @@ int main(int argc, char** argv) {
 	       why, (unsigned long long)cycle, (unsigned long long)instr, instr ? double(cycle) / instr : 0.0,
 	       (unsigned long long)io_count);
 	printf("last PC %08X; %llu progress codes, the last %02X\n", last_pc, (unsigned long long)post_count, post_last);
+	if (pause_every) printf("pll_pause handshakes completed: %llu (state=%d)\n", (unsigned long long)pause_ok, pause_st);
 	if (hang_lim || memdump_path) {
 		printf("the last instructions retired (pc, the word in memory, msr, clock):\n");
 		size_t n = ring_n < ring.size() ? ring_n : ring.size();
@@ -791,8 +926,8 @@ int main(int argc, char** argv) {
 	if (memdump_path) {
 		FILE* mf = fopen(memdump_path, "wb");
 		if (mf) {
-			for (uint32_t a = 0; a < (ram_mb << 20) && a < MEM_BYTES; a += 4) {
-				uint32_t w = rd32(a);
+			for (uint32_t a = 0; a < (uint64_t(ram_mb) << 20) && a < MEM_BYTES; a += 4) {
+				uint32_t w = rd32_ram(a);
 				uint8_t b[4] = {uint8_t(w >> 24), uint8_t(w >> 16), uint8_t(w >> 8), uint8_t(w)};
 				fwrite(b, 1, 4, mf);
 			}
@@ -819,7 +954,7 @@ int main(int argc, char** argv) {
 		FILE* vf = fopen(vram_path, "wb");
 		if (vf) {
 			// in VRAM's byte order: byte a in DDR3 word a >> 3, lane a & 7
-			for (uint32_t a = 0; a < (2u << 20); a++) fputc(int(ddr[a >> 3] >> (8 * (a & 7))) & 0xFF, vf);
+			for (uint32_t a = 0; a < (2u << 20); a++) fputc(int(ddr_vram[a >> 3] >> (8 * (a & 7))) & 0xFF, vf);
 			fclose(vf);
 		}
 	}

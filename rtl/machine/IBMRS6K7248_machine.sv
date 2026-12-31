@@ -132,11 +132,23 @@ module IBMRS6K7248_machine
 	input  logic         clk,
 	input  logic         reset,
 	input  logic [8:0]   simm_cfg,                  // the SIMM pairs, 3 bits each (above; quasi-static)
-	input  logic [4:0]   rom_at,                    // the ROM's SDRAM offset in 4 MB (quasi-static)
 	input  logic         rom_512k,                  // the ROM image is 512 KB: the second socket (FFF80000) is empty
 	input  logic [7:0]   planar_id,                 // port 0852 (quasi-static)
 
-	// the CPU's memory port
+	// Decoded MPC105 & SIMM bank configuration exported to IBMRS6K7248_l2cache
+	output logic [7:0]   bank_en_o,
+	output logic [79:0]  bank_start_o,
+	output logic [79:0]  bank_end_o,
+	output logic [7:0]   bk_dram_o,
+	output logic [7:0]   bk_big_o,
+	output logic [7:0]   bk_huge_o,
+	output logic [63:0]  bk_base_o,
+
+	// Floating memory-bus value tracker from upstream L2 RAM writes
+	input  logic         fb_we,
+	input  logic [31:0]  fb_wdata,
+
+	// CPU MMIO & non-RAM/non-ROM bypass port (from IBMRS6K7248_l2cache.io_* via bus_cdc)
 	input  logic         c_req,
 	input  logic         c_we,
 	input  logic         c_line,
@@ -146,21 +158,16 @@ module IBMRS6K7248_machine
 	output logic         c_ack,
 	output logic [255:0] c_rdata,
 
-	// RAM and ROM, by SDRAM offset, to DSPPC604_memcdc
-	output logic         m_req,
-	output logic         m_we,
-	output logic         m_line,
-	output logic [31:2]  m_addr,
-	output logic [3:0]   m_be,
-	output logic [255:0] m_wdata,
-	input  logic         m_ack,
-	input  logic [255:0] m_rdata,
-
-	// the CPU's snoop port (DSPPC604)
-	output logic         snoop_req,
-	output logic         snoop_we,
-	output logic [31:5]  snoop_addr,
-	input  logic         snoop_ack,
+	// 64-bit Planar DMA master port (to IBMRS6K7248_l2cache.dma_*)
+	output logic         dma_req,
+	output logic         dma_we,
+	output logic         dma_le,
+	output logic [31:3]  dma_addr,
+	output logic [7:0]   dma_be,
+	output logic [63:0]  dma_wdata,
+	input  logic         dma_ack,
+	input  logic [63:0]  dma_rdata,
+	input  logic         dma_err,
 
 	// the 53C810's SCSI bus (IBMRS6K7248_scsitgt's byte-level one)
 	output logic         sb_sel,
@@ -343,10 +350,19 @@ always_ff @(posedge clk) begin
 		endcase
 end
 
-// the MPC105's bank registers
+// the MPC105's bank registers (exported to IBMRS6K7248_l2cache for on-chip RAM/ROM translation)
 logic [7:0]      bank_en;
 logic [7:0][9:0] bank_start, bank_end;
 logic [31:0]     picr1;
+wire             unused_rom_512k = rom_512k;
+
+assign bank_en_o    = bank_en;
+assign bank_start_o = bank_start;
+assign bank_end_o   = bank_end;
+assign bk_dram_o    = {2'b00, bk_dram};
+assign bk_big_o     = {2'b00, bk_big};
+assign bk_huge_o    = 8'h00;
+assign bk_base_o    = {16'h0000, bk_base[5], bk_base[4], bk_base[3], bk_base[2], bk_base[1], bk_base[0]};
 
 // ---- decode -------------------------------------------------------------------------------
 // ---- the bridge's byte-lane swap in little-endian mode ------------------------------------
@@ -368,31 +384,10 @@ wire  [31:2]  x_addr  = le_dev & ~c_line ? {c_addr[31:3], ~c_addr[2]} : c_addr;
 wire  [3:0]   x_be    = le_dev ? {c_be[0], c_be[1], c_be[2], c_be[3]} : c_be;
 wire  [255:0] x_wdata = ~le_dev ? c_wdata : c_line ? swap_line(c_wdata) : {224'h0, rev32(c_wdata[31:0])};
 
-wire [31:0] a      = {x_addr, 2'b00};
-
-// the bank holding an address (the lowest if programmed to overlap), and its MB's offset in
-// the SDRAM: {hit, offset}
-function automatic logic [8:0] ram_dec(input logic [31:20] ad);
-	ram_dec = 9'd0;
-	for (int n = 5; n >= 0; n--)
-		if (bank_en[n] && bk_dram[n] && ad[31:30] == 2'b00 &&
-		    ad[29:20] >= bank_start[n] && ad[29:20] <= bank_end[n])
-			ram_dec = {1'b1, bk_base[n] + {3'd0, (ad[24:20] - bank_start[n][4:0]) & (bk_big[n] ? 5'h1F : 5'h07)}};
-endfunction
-wire  [8:0] c_dec     = ram_dec(a[31:20]);
-wire        is_ram    = c_dec[8];
-wire  [7:0] ram_mb_at = c_dec[7:0];             // SDRAM offset of the address's MB
-wire        is_rom = a[31:20] == 12'hFFF && !(rom_512k && a[19]);
-wire        to_mem = is_ram | (is_rom & ~c_we);
-wire [19:2] rom_a  = a[19:2];
-
-// ---- the PCI bus masters' DMA (the 53C810, the PCnet) and the CPU on the memory port --------
+// ---- Planar 64-bit DMA arbitration (ISA DMA > 53C810 SCSI > PCnet -> IBMRS6K7248_l2cache) ---
 logic         dm_req, dm_we, dm_ack, dm_err;
 logic [31:3]  dm_addr;
-logic [7:0]   dm_be;
-logic [63:0]  dm_wdata, dm_rdata;
-// each master's request (one doubleword, held until its ack); one at a time: the ISA DMA first (audio
-// waits on it), then the 810, then the PCnet
+logic [63:0]  dm_rdata;
 logic         ncr_dm_req, ncr_dm_we, pcn_dm_req, pcn_dm_we, isa_dm_req, isa_dm_we;
 logic [31:3]  ncr_dm_addr, pcn_dm_addr, isa_dm_addr;
 logic [7:0]   ncr_dm_be, pcn_dm_be, isa_dm_be;
@@ -410,106 +405,24 @@ end
 assign dm_req   = dm_hold & (dm_sel == 2'd2 ? isa_dm_req : dm_sel == 2'd1 ? pcn_dm_req : ncr_dm_req);
 assign dm_we    = dm_sel == 2'd2 ? isa_dm_we    : dm_sel == 2'd1 ? pcn_dm_we    : ncr_dm_we;
 assign dm_addr  = dm_sel == 2'd2 ? isa_dm_addr  : dm_sel == 2'd1 ? pcn_dm_addr  : ncr_dm_addr;
-// (little-endian mode: a doubleword's bytes and their enables reversed, both ways; LE_DMA_SWAP 0 turns it
-// off for experiments. With it the 53C810 reads ARC's SCRIPTS right: DCMD 11, its table-indirect MOVE)
 localparam bit LE_DMA_SWAP = 1'b1;
-function automatic logic [63:0] rev64(input logic [63:0] x);
-	for (int i = 0; i < 8; i++) rev64[8 * i +: 8] = x[56 - 8 * i +: 8];
-endfunction
-function automatic logic [7:0] rev8(input logic [7:0] x);
-	for (int i = 0; i < 8; i++) rev8[i] = x[7 - i];
-endfunction
 wire  [7:0]   dm_be_m    = dm_sel == 2'd2 ? isa_dm_be    : dm_sel == 2'd1 ? pcn_dm_be    : ncr_dm_be;
 wire  [63:0]  dm_wdata_m = dm_sel == 2'd2 ? isa_dm_wdata : dm_sel == 2'd1 ? pcn_dm_wdata : ncr_dm_wdata;
 wire          le_dma     = le_bus & LE_DMA_SWAP;
-assign dm_be    = le_dma ? rev8(dm_be_m)     : dm_be_m;
-assign dm_wdata = le_dma ? rev64(dm_wdata_m) : dm_wdata_m;
+
+assign dma_req   = dm_req;
+assign dma_we    = dm_we;
+assign dma_le    = le_dma;
+assign dma_addr  = dm_addr;
+assign dma_be    = dm_be_m;
+assign dma_wdata = dm_wdata_m;
+assign dm_ack    = dma_ack;
+assign dm_rdata  = dma_rdata;
+assign dm_err    = dma_err;
+
 wire          ncr_dm_ack = dm_ack & dm_sel == 2'd0;
 wire          pcn_dm_ack = dm_ack & dm_sel == 2'd1;
 wire          isa_dm_ack = dm_ack & dm_sel == 2'd2;
-wire  [31:0]  dpa     = {dm_addr, 3'b000};                 // the PCI address
-wire  [8:0]   d_dec   = ram_dec({1'b0, dpa[30:20]});
-wire          d_ok    = dpa[31] & d_dec[8];                // memory behind the MPC105's window
-
-typedef enum logic [2:0] {DQ_IDLE, DQ_SNOOP, DQ_MEM, DQ_SNOOP2, DQ_DONE} dq_t;
-dq_t          dq;
-logic         dq_w1;                                       // a write's second word (be 3-0) still to go
-logic         own_cpu, own_dma;                            // whose request the crossing holds
-logic         snoop_gap;
-wire          port_free = ~own_cpu & ~own_dma;
-wire          grant_dma = port_free & (dq == DQ_MEM);
-wire          grant_cpu = port_free & ~grant_dma & (dq != DQ_MEM) & c_req & to_mem & ~dev_busy;
-wire          pres_dma  = own_dma | grant_dma;
-// the doubleword's word this access is: a read takes the line, a write word 0 (be 7-4) then 1
-wire          dm_hi     = dm_we & (dq_w1 | dm_be[7:4] == 4'h0);
-
-assign snoop_req  = dq == DQ_SNOOP || (dq == DQ_SNOOP2 && !snoop_gap);
-assign snoop_we   = dm_we;
-assign snoop_addr = dpa[31:5] & 27'h3FF_FFFF;              // the memory address (bit 31 the window's)
-
-assign m_req   = pres_dma | ((own_cpu | grant_cpu) & c_req & to_mem);
-assign m_we    = pres_dma ? dm_we : c_we;
-assign m_line  = pres_dma ? ~dm_we : c_line;
-assign m_addr  = pres_dma ? {4'd0, d_dec[7:0], dpa[19:3], dm_hi} :
-                 is_rom ? {5'd0, rom_at, 2'b00, rom_a} : {4'd0, ram_mb_at, a[19:2]};
-assign m_be    = pres_dma ? (dm_hi ? dm_be[3:0] : dm_be[7:4]) : x_be;
-assign m_wdata = pres_dma ? {224'h0, dm_hi ? dm_wdata[31:0] : dm_wdata[63:32]} : x_wdata;
-wire   cpu_m_ack = m_ack & own_cpu;
-
-always_ff @(posedge clk) begin
-	dm_ack <= 1'b0;
-	if (m_ack) begin
-		own_cpu <= 1'b0;
-		own_dma <= 1'b0;
-	end
-	else begin
-		if (grant_cpu) own_cpu <= 1'b1;
-		if (grant_dma) own_dma <= 1'b1;
-	end
-	snoop_gap <= 1'b0;
-	case (dq)
-		DQ_IDLE: if (dm_req && !dm_ack) begin
-			dq_w1 <= 1'b0;
-			if (!d_ok) begin                                   // a master abort
-				dm_err <= 1'b1; dm_rdata <= 64'hFFFF_FFFF_FFFF_FFFF; dm_ack <= 1'b1; dq <= DQ_DONE;
-			end
-			else begin dm_err <= 1'b0; dq <= DQ_SNOOP; end
-		end
-		DQ_SNOOP: if (snoop_ack) dq <= DQ_MEM;
-		DQ_MEM: if (m_ack && own_dma) begin
-			dm_rdata <= le_dma ? rev64(m_rdata[255 - 64 * dpa[4:3] -: 64]) : m_rdata[255 - 64 * dpa[4:3] -: 64];
-			if (dm_we && !dm_hi && dm_be[3:0] != 4'h0) dq_w1 <= 1'b1;      // the second word next
-			else if (dm_we) begin snoop_gap <= 1'b1; dq <= DQ_SNOOP2; end
-			else begin dm_ack <= 1'b1; dq <= DQ_DONE; end
-		end
-		DQ_SNOOP2: if (!snoop_gap && snoop_ack) begin dm_ack <= 1'b1; dq <= DQ_DONE; end
-		default: dq <= DQ_IDLE;                                 // the acknowledge's cycle
-	endcase
-	if (reset) begin
-		dq        <= DQ_IDLE;
-		own_cpu   <= 1'b0;
-		own_dma   <= 1'b0;
-		snoop_gap <= 1'b0;
-		dm_ack    <= 1'b0;
-		dq_w1     <= 1'b0;
-	end
-end
-
-// The network probe's (nothing reads them unless IBMRS6K7248_NETPROBE): against a DMA write's line, a CPU
-// line read granted while the snoop is out (a cache that answered first fetching it again, old data), and a
-// CPU line write granted in the second snoop of a copy not read again since the DMA wrote (an old copy written
-// over the DMA's data; a copy read in the second snoop has the new data, and its write-back is sound)
-wire  [22:0]  dq_line  = {d_dec[7:0], dpa[19:5]};
-wire  [22:0]  cpu_line = {ram_mb_at, a[19:5]};
-wire          pr_same  = dm_we & is_ram & c_line & cpu_line == dq_line;
-logic [3:0]   c_race = 4'd0, c_wb2 = 4'd0;
-logic         pr_fresh = 1'b0;
-always_ff @(posedge clk) begin
-	if (grant_cpu & pr_same & ~c_we & dq == DQ_SNOOP)  c_race <= c_race + 4'd1;
-	if (grant_cpu & pr_same &  c_we & dq == DQ_SNOOP2 & ~pr_fresh) c_wb2 <= c_wb2 + 4'd1;
-	if (dq != DQ_SNOOP2) pr_fresh <= 1'b0;
-	else if (grant_cpu & pr_same & ~c_we) pr_fresh <= 1'b1;
-end
 
 // ---- device accesses, a word at a time ----------------------------------------------------
 logic         dev_busy;                 // a device request taken, not yet answered
@@ -526,7 +439,7 @@ logic [2:0]   d_k;                      // the word of the line
 logic         d_sel;                    // the word's access, this cycle
 logic [31:0]  line_buf [8];
 
-wire          dev_take = c_req & ~to_mem & ~dev_busy & ~dev_ack;
+wire          dev_take = c_req & ~dev_busy & ~dev_ack;
 // the word's address, data and byte enables, registered: the devices see them, and d_go, a clock
 // after d_sel (the line's word mux stays out of their decoding)
 logic [31:0]  p_a, p_wd;
@@ -594,6 +507,11 @@ always_ff @(posedge clk) begin
 end
 
 // the S3's request: from the word's access until its answer
+wire          s3_hit;
+wire   [3:0]  le_be;
+wire  [31:0]  le_wd;
+logic [31:0]  cf8;
+wire          cfg_dev14, cfg_dev16, cfg_dev12;
 always_ff @(posedge clk) begin
 	if (d_go & s3_hit) s3_sel <= 1'b1;
 	if (s3_ack)         s3_sel <= 1'b0;
@@ -678,7 +596,7 @@ IBMRS6K7248_uart #(.CLK_HZ(CPU_HZ), .FAST(UART_FAST)) com2 (
 // ---- the S3 Vision864 (PCI device 14): its ports, its frame buffer --------------------------
 wire        s_pcimem = p_a[31:30] == 2'b11 && p_a[31:24] != 8'hFF;      // C0000000-FEFFFFFF
 logic       s3_io_hit, s3_mem_hit;
-wire        s3_hit   = (s_isa & s3_io_hit) | (s_pcimem & s3_mem_hit);
+assign      s3_hit   = (s_isa & s3_io_hit) | (s_pcimem & s3_mem_hit);
 logic [31:0] s3_cfg_q;
 logic        s3_irq;
 IBMRS6K7248_s3 #(.CLK_HZ(CPU_HZ)) s3 (
@@ -699,12 +617,15 @@ wire        ide_planar = planar_id[7:2] == 6'b111100;
 // ---- the NCR 53C810 (PCI device 16): its registers at BAR0 in PCI I/O space, and at BAR1 in PCI
 // memory space (NT's symc810.sys uses that one only) -----------------------------------------------
 wire         s_pciio = p_a[31:30] == 2'b10 && !s_pcicf && !s_iack;      // 80000000-BF7FFFFF less the above
-logic        ncr_io_on, ncr_mem_on;
+logic        ncr_io_on, ncr_mem_on, n_rst;
 logic [31:8] ncr_io_base, ncr_mem_base;
 wire         ncr_hit = (s_pciio && ncr_io_on && ncr_io_base == {2'b00, ia[29:8]}) ||
                        (s_pcimem && ncr_mem_on && ncr_mem_base == {2'b00, p_a[29:8]});
 logic [31:0] ncr_cfg_q, ncr_q;
 logic        ncr_irq;
+logic        n_sel, n_sel_atn, n_sel_done, n_sel_fail, n_bsy, n_req, n_ack, n_ackhold, n_atn;
+logic [2:0]  n_sel_id;
+logic [7:0]  n_idata;
 IBMRS6K7248_ncr810 #(.STO_UNIT(STO_UNIT)) ncr810 (
 	.clk, .reset,
 	.cfg_sel(d_go & cfg_dev16), .cfg_we(d_we), .cfg_reg(cf8[7:2]), .cfg_be(le_be), .cfg_wdata(le_wd), .cfg_rdata(ncr_cfg_q),
@@ -714,7 +635,7 @@ IBMRS6K7248_ncr810 #(.STO_UNIT(STO_UNIT)) ncr810 (
 	.dm_ack(ncr_dm_ack), .dm_err, .dm_rdata,
 	.sb_sel(n_sel), .sb_sel_id(n_sel_id), .sb_sel_atn(n_sel_atn), .sb_sel_done(n_sel_done), .sb_sel_fail(n_sel_fail),
 	.sb_bsy(n_bsy), .sb_req(n_req), .sb_phase, .sb_tdata,
-	.sb_ack(n_ack), .sb_idata(n_idata), .sb_ackhold(n_ackhold), .sb_atn(n_atn), .sb_rst
+	.sb_ack(n_ack), .sb_idata(n_idata), .sb_ackhold(n_ackhold), .sb_atn(n_atn), .sb_rst(n_rst)
 );
 
 // ---- the 850's IDE, as a real 850 has it: the hard disk (IBMRS6K7248_idehd, the OSD's disk 0 image) the
@@ -726,9 +647,6 @@ IBMRS6K7248_ncr810 #(.STO_UNIT(STO_UNIT)) ncr810 (
 // installed OS/2 then needed its loader's prompts answered by hand.) The CD-ROM, under the 830/850 planar
 // IDs only, is a second initiator on the SCSI target's bus, given it while the 53C810 has nothing connected (a
 // 53C810 selection while it holds the bus is not seen: under the 850's personality the OSes use the IDE drive)
-logic        n_sel, n_sel_atn, n_sel_done, n_sel_fail, n_bsy, n_req, n_ack, n_ackhold, n_atn;
-logic [2:0]  n_sel_id;
-logic [7:0]  n_idata;
 logic [31:0] atapi_q;
 logic        atapi_irq, atapi_hit;
 `ifdef IBMRS6K7248_ATAPI
@@ -744,9 +662,9 @@ logic [7:0]  at_idata, hd_idata;
 logic [31:0] hd_q;
 wire         i_own = at_own | hd_own;
 always_ff @(posedge clk) begin
-	if (!i_own && at_want && !sb_bsy && !n_sel) at_own <= 1'b1;
+	if (!i_own && at_want && !sb_bsy && !n_sel && !n_rst) at_own <= 1'b1;
 	else if (at_own && !at_want && !sb_bsy) at_own <= 1'b0;
-	if (!i_own && !at_want && hd_want && !sb_bsy && !n_sel) hd_own <= 1'b1;
+	if (!i_own && !at_want && hd_want && !sb_bsy && !n_sel && !n_rst) hd_own <= 1'b1;
 	else if (hd_own && !hd_want && !sb_bsy) hd_own <= 1'b0;
 	if (reset) begin at_own <= 1'b0; hd_own <= 1'b0; end
 end
@@ -781,6 +699,7 @@ assign sb_ack     = at_own ? at_ack    : hd_own ? hd_ack    : n_ack;
 assign sb_idata   = at_own ? at_idata  : hd_own ? hd_idata  : n_idata;
 assign sb_ackhold = i_own  ? 1'b0      : n_ackhold;
 assign sb_atn     = i_own  ? 1'b0      : n_atn;
+assign sb_rst     = i_own  ? 1'b0      : n_rst;
 assign n_sel_done = !i_own & sb_sel_done;
 assign n_sel_fail = !i_own & (sb_sel_fail | hd_hide_fail);
 assign n_bsy      = !i_own & sb_bsy;
@@ -802,7 +721,7 @@ wire         hd_selected = 1'b0;
 wire  [1:0]  r838 = 2'b00;
 wire         r838_hit = 1'b0;
 assign sb_sel = n_sel;  assign sb_sel_id = n_sel_id;  assign sb_sel_atn = n_sel_atn;  assign sb_ack = n_ack;
-assign sb_idata = n_idata;  assign sb_ackhold = n_ackhold;  assign sb_atn = n_atn;
+assign sb_idata = n_idata;  assign sb_ackhold = n_ackhold;  assign sb_atn = n_atn;  assign sb_rst = n_rst;
 assign n_sel_done = sb_sel_done;  assign n_sel_fail = sb_sel_fail;  assign n_bsy = sb_bsy;  assign n_req = sb_req;
 `endif
 
@@ -885,7 +804,7 @@ IBMRS6K7248_pic pic (
 	.wdata(bwd), .rdata(pic_q),
 	.irq, .intr(ext_irq), .dbg(pic_dbg)
 );
-assign en_dbg = {pic_dbg[63:40], c_race, c_wb2, pic_dbg[31:8], 3'(dq), dm_hold, s3_irq, ncr_irq, pcn_irq, ext_irq, pcn_dbg};
+assign en_dbg = {pic_dbg[63:40], 8'h00, pic_dbg[31:8], 3'd0, dm_hold, s3_irq, ncr_irq, pcn_irq, ext_irq, pcn_dbg};
 
 IBMRS6K7248_pit #(.CLK_HZ(CPU_HZ)) pit (
 	.clk, .reset,
@@ -994,7 +913,12 @@ end
 // the request lines: COM1's INTR as a PC board gates it, with OUT2
 // IRQ 15: every PCI device's interrupt (Carolina's routing): the S3's and the 53C810's
 // IRQ 13: the scatter/gather's list ends; IRQ 5: the codec, the Sound Blaster, the MPU-401
-assign irq = {s3_irq | ncr_irq | pcn_irq, 1'b0, sg_irq | (|r838), irq12, 3'b000, irq8, 2'b00, aud_irq | sb_irq | mpu_irq, com1_irq & com1_out2, com2_irq & com2_out2, 1'b0, irq1, irq0} | (16'(irq6) << 6);
+wire  [2:0]  irq13_src = {sg_irq, r838};
+logic [2:0]  irq13_src_q;
+always_ff @(posedge clk) irq13_src_q <= reset ? 3'd0 : irq13_src;
+wire         irq13_retrig = (|irq13_src_q) && (|(irq13_src & ~irq13_src_q) || |(irq13_src_q & ~irq13_src));
+wire         irq13_line   = (|irq13_src) & ~irq13_retrig;
+assign irq = {s3_irq | ncr_irq | pcn_irq, 1'b0, irq13_line, irq12, 3'b000, irq8, 2'b00, aud_irq | sb_irq | mpu_irq, com1_irq & com1_out2, com2_irq & com2_out2, 1'b0, irq1, irq0} | (16'(irq6) << 6);
 
 // the planar ID, the SIMMs' presence detect
 wire        planar_hit = s_isa && bport == 16'h0852;
@@ -1004,8 +928,7 @@ wire        pd_hit     = s_isa && bport[15:2] == 14'h0220 && bport[1:0] != 2'd3;
 // last word written to memory or to such an address)
 logic [31:0] mem_bus;
 always_ff @(posedge clk) begin
-	if (m_ack & m_we & ~m_line) mem_bus <= m_wdata[31:0];
-	if (m_ack & m_we &  m_line) mem_bus <= m_wdata[31:0];          // a line's last word
+	if (fb_we) mem_bus <= fb_wdata;
 	if (d_go & d_we & ~d_addr[31]) mem_bus <= p_wd;
 end
 
@@ -1014,17 +937,16 @@ end
 function automatic logic [31:0] swap32(input logic [31:0] x);
 	swap32 = {x[7:0], x[15:8], x[23:16], x[31:24]};
 endfunction
-wire  [3:0] le_be = {p_be[0], p_be[1], p_be[2], p_be[3]};
-wire [31:0] le_wd = swap32(p_wd);
-logic [31:0] cf8;
+assign      le_be = {p_be[0], p_be[1], p_be[2], p_be[3]};
+assign      le_wd = swap32(p_wd);
 wire        cf8_hit = s_isa && port == 16'h0CF8;
 wire        cfc_hit = s_isa && port == 16'h0CFC;
 wire        cfg_on  = cf8[31] && cf8[23:16] == 8'd0 && cf8[10:8] == 3'd0;   // bus 0, function 0
 wire        cfg_dev0  = cfc_hit && cfg_on && cf8[15:11] == 5'd0;
 wire        cfg_dev11 = cfc_hit && cfg_on && cf8[15:11] == 5'd11;
-wire        cfg_dev14 = cfc_hit && cfg_on && cf8[15:11] == 5'd14;
-wire        cfg_dev16 = cfc_hit && cfg_on && cf8[15:11] == 5'd16;
-wire        cfg_dev12 = cfc_hit && cfg_on && cf8[15:11] == 5'd12;
+assign      cfg_dev14 = cfc_hit && cfg_on && cf8[15:11] == 5'd14;
+assign      cfg_dev16 = cfc_hit && cfg_on && cf8[15:11] == 5'd16;
+assign      cfg_dev12 = cfc_hit && cfg_on && cf8[15:11] == 5'd12;
 always_ff @(posedge clk) begin
 	if (d_go & d_we & cf8_hit)
 		for (int k = 0; k < 4; k++) if (le_be[k]) cf8[8 * k +: 8] <= le_wd[8 * k +: 8];
@@ -1059,7 +981,7 @@ logic       q_iomap, q_atapi, q_atsec, q_838, q_atdp, q_atcmd;
 logic       q_com1, q_planar, q_pd, q_cf8, q_cfc, q_dev0, q_dev11, q_fcio, q_pcicf, q_iack, q_dev16, q_ncr, q_dev12, q_pcn;
 // the byte-wide ISA devices (a byte lane each access: wider accesses are split for them)
 assign      q_byte    = q_com1 | q_com2 | q_fdc | q_sio | q_pic | q_pit | q_kbc | q_rtc | q_ee | q_p92 | q_aud | q_sb |
-                        q_fm | q_mpu | q_joy | q_dma | q_planar | q_iomap | q_pd | q_fcio | q_838;
+                        q_fm | q_mpu | q_joy | q_dma | q_planar | q_iomap | q_pd | q_fcio | q_838 | (q_atapi & ~q_atdp);
 assign      q_lane_be = 4'b1000 >> q_lane;
 always_ff @(posedge clk) if (d_go) begin
 	q_com1  <= com1_hit;
@@ -1167,12 +1089,11 @@ always_ff @(posedge clk) begin
 end
 
 // ---- to the CPU -------------------------------------------------------------------------
-assign c_ack   = cpu_m_ack | dev_ack;
+assign c_ack   = dev_ack;
 logic [255:0] x_rdata;
 assign c_rdata = ~le_dev ? x_rdata : c_line ? swap_line(x_rdata) : {224'h0, rev32(x_rdata[31:0])};
-assign x_rdata = ~dev_ack ? m_rdata :
-                 d_line   ? {line_buf[0], line_buf[1], line_buf[2], line_buf[3],
-                             line_buf[4], line_buf[5], line_buf[6], line_buf[7]} :
-                            {224'h0, line_buf[0]};
+assign x_rdata = d_line ? {line_buf[0], line_buf[1], line_buf[2], line_buf[3],
+                           line_buf[4], line_buf[5], line_buf[6], line_buf[7]} :
+                          {224'h0, line_buf[0]};
 
 endmodule

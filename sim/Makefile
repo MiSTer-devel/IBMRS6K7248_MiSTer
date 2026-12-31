@@ -13,11 +13,13 @@ BUILD     ?= build
 
 HERE := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 CPU  := $(HERE)../rtl/DSPPC604
+PPC  := $(HERE)../rtl/ppc604
 MACH := $(HERE)../rtl/machine
 
 CPU_SRCS  := $(addprefix $(CPU)/,$(shell grep -o '[A-Za-z0-9_]*\.sv' $(CPU)/DSPPC604.qip))
-# the SDRAM controller is the board's; the bench answers the crossing's far side itself
-MACH_SRCS := $(addprefix $(MACH)/,$(filter-out IBMRS6K7248_sdram.sv,$(shell grep -o '[A-Za-z0-9_]*\.sv' $(MACH)/IBMRS6K7248_machine.qip)))
+PPC_SRCS  := $(addprefix $(PPC)/,$(shell grep -o '[A-Za-z0-9_]*\.sv' $(PPC)/ppc604.qip))
+MACH_SRCS := $(addprefix $(MACH)/,$(shell grep -o '[A-Za-z0-9_]*\.sv' $(MACH)/IBMRS6K7248_machine.qip))
+USE_PPC604_V2 ?= 1
 
 # (PROCASSINIT and MULTIDRIVEN: Verilator 5.04x's lint of registers given an initial value, the
 #  UART's and the RTC's, which the FPGA honours; 5.028 did not flag them)
@@ -59,11 +61,11 @@ all:
 
 machine_tb: $(BUILD)/machine_tb
 
-$(BUILD)/VIBMRS6K7248_system.mk: $(CPU_SRCS) $(MACH_SRCS) $(HERE)tb_main.cpp $(CPU)/DSPPC604.qip $(MACH)/IBMRS6K7248_machine.qip $(HERE)Makefile
+$(BUILD)/VIBMRS6K7248_system.mk: $(CPU_SRCS) $(PPC_SRCS) $(MACH_SRCS) $(HERE)tb_main.cpp $(CPU)/DSPPC604.qip $(PPC)/ppc604.qip $(MACH)/IBMRS6K7248_machine.qip $(HERE)Makefile
 	@mkdir -p $(BUILD)
-	@$(VERILATOR) $(VFLAGS) --top-module IBMRS6K7248_system -GUART_FAST=1 -GRTC_FAST=$(RTC_FAST) -GSTO_UNIT=2 -Mdir $(BUILD) -o machine_tb \
+	@$(VERILATOR) $(VFLAGS) --top-module IBMRS6K7248_system -GUSE_PPC604_V2=$(USE_PPC604_V2) -GUART_FAST=1 -GRTC_FAST=$(RTC_FAST) -GSTO_UNIT=2 -Mdir $(BUILD) -o machine_tb \
 		-CFLAGS "-std=c++17 $(GCC_MEM)" \
-		$(CPU_SRCS) $(MACH_SRCS) $(HERE)tb_main.cpp \
+		$(CPU_SRCS) $(PPC_SRCS) $(MACH_SRCS) $(HERE)tb_main.cpp \
 		> $(BUILD)/build.log 2>&1 || (cat $(BUILD)/build.log; false)
 	@grep -E '^%Warning' $(BUILD)/build.log || true
 
@@ -82,7 +84,7 @@ $(BUILD)/machine_tb: $(BUILD)/VIBMRS6K7248_system.mk $(BUILD)/opt.stamp FORCE
 # the chip modelled in sim/sdram_chip.h, the ROM through the upload port; no snapshots). Its
 # own directory and prefix; the same options otherwise.
 SD_BUILD := $(BUILD)_sd
-SD_SRCS  := $(CPU_SRCS) $(MACH_SRCS) $(MACH)/IBMRS6K7248_sdram.sv $(HERE)sdsys_top.sv
+SD_SRCS  := $(CPU_SRCS) $(PPC_SRCS) $(MACH_SRCS) $(MACH)/IBMRS6K7248_sdram.sv $(HERE)sdsys_top.sv
 
 machine_sd: $(SD_BUILD)/machine_sd
 
@@ -100,7 +102,7 @@ tools/fst2vcd: tools/fst2vcd.c
 	gcc -O2 -DFST_CONFIG_INCLUDE='"fst_config.h"' -I$(FSTAPI) -o $@ $< $(FSTAPI)/fstapi.c $(FSTAPI)/fastlz.c $(FSTAPI)/lz4.c -lz -lpthread
 
 lint:
-	$(VERILATOR) --lint-only $(WARN) --top-module IBMRS6K7248_system $(CPU_SRCS) $(MACH_SRCS)
+	$(VERILATOR) --lint-only $(WARN) --top-module IBMRS6K7248_system -GUSE_PPC604_V2=$(USE_PPC604_V2) $(CPU_SRCS) $(PPC_SRCS) $(MACH_SRCS)
 
 clean:
 	rm -rf $(BUILD)

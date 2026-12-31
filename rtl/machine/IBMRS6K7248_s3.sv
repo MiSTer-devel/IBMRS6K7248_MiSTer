@@ -72,8 +72,13 @@ module IBMRS6K7248_s3
 
 	// to and from the picture side (IBMRS6K7248_s3video), which runs in clk_v
 	input  logic        clk_v,
-	output logic [11:0] h_total, h_disp, h_ss, h_sl,     // in pixels
-	output logic [10:0] v_total, v_disp, v_ss,
+	output logic [11:0] h_total,
+	output logic [11:0] h_disp,
+	output logic [11:0] h_ss,
+	output logic [11:0] h_sl,
+	output logic [10:0] v_total,
+	output logic [10:0] v_disp,
+	output logic [10:0] v_ss,
 	output logic [4:0]  v_sl,
 	output logic [2:0]  v_depth,       // 0 8 bits a pixel (the palette), 1 15 (5-5-5), 2 16 (5-6-5), 3 32 (8-8-8), 4 24
 	output logic [20:0] v_start,
@@ -83,10 +88,12 @@ module IBMRS6K7248_s3
 	output logic [6:0]  v_pll_m,
 	output logic [7:0]  v_pll_n,       // N[4:0], and in 7:5 the post-divider's power of 2 (the pixel's)
 	output logic        v_cur_on,
-	output logic [10:0] v_cur_x, v_cur_y,
+	output logic [10:0] v_cur_x,
+	output logic [10:0] v_cur_y,
 	output logic [10:0] v_cur_base,
 	output logic        v_cur_x11,
-	output logic [23:0] v_cur_fg, v_cur_bg,   // 8 bits a pixel: palette indexes; else pixel values
+	output logic [23:0] v_cur_fg,
+	output logic [23:0] v_cur_bg,
 	input  logic [7:0]  pal_vaddr,
 	output logic [17:0] pal_vq,
 	// the text mode (GR6 bit 0 clear): {text, 9-dot, CR09 height - 1 (5), cursor start (5), end (5), off,
@@ -105,8 +112,20 @@ module IBMRS6K7248_s3
 // ---- PCI header -------------------------------------------------------------------------
 logic [15:0] pci_cmd;
 logic [7:0]  pci_int_line;
-logic [31:15] rom_base;                  // PCI 30: the BIOS ROM base the 864 has (32 KB, as 86Box's S3); no ROM behind it here
+logic [31:15] rom_base;                  // PCI 30: expansion ROM base (32 KB window, unpopulated)
 logic        rom_en;
+// Active CRTC/S3 control registers read by hardware (full readback lives in vga_rb M10K)
+logic [7:0]  cr_low [8];
+logic [4:0]  cr09, cr0B;
+logic [5:0]  cr0A, cr51;
+logic [7:0]  cr0C, cr0D, cr0E, cr0F, cr10, cr11, cr12, cr13, cr31, cr36, cr37;
+logic [7:0]  cr47, cr49, cr4D, cr55, cr58, cr59, cr5A, cr5D, cr5E;
+logic [6:0]  cr6A;
+logic [3:0]  cr35;
+logic [2:0]  cr42, cr46, cr48, cr4C;
+logic [1:0]  cr50;
+logic        cr32_4, cr45_0, cr53_4;
+logic        ge_busy, pt_ready;
 always_ff @(posedge clk) begin
 	if (cfg_sel & cfg_we) begin
 		if (cfg_reg == 6'h01) begin
@@ -126,7 +145,7 @@ always_ff @(posedge clk) begin
 			6'h00:   cfg_rdata <= 32'h88C0_5333;
 			6'h01:   cfg_rdata <= {16'h0200, pci_cmd};
 			6'h02:   cfg_rdata <= 32'h0300_0000;          // display controller, VGA (an open question: docs/s3_design.md 5)
-			6'h04:   cfg_rdata <= {cr[7'h59], cr[7'h5A][7], 23'h0};   // BAR0: the linear window, 8 MB of memory
+			6'h04:   cfg_rdata <= {cr59, cr5A[7], 23'h0};   // BAR0: the linear window, 8 MB of memory
 			// (Sun's VOF lists a ROM BAR in the node's "reg", and its 864 driver takes the 3C0 registers as the fifth)
 			6'h0C:   cfg_rdata <= {rom_base, 14'h0, rom_en};
 			6'h0F:   cfg_rdata <= {16'h0000, 8'h01, pci_int_line};
@@ -140,16 +159,20 @@ wire mem_on = pci_cmd[1];
 
 // ---- registers --------------------------------------------------------------------------
 logic [7:0] misc;                   // 3C2 / 3CC
-logic [7:0] sr [32];
+logic [7:0] sr1 = 8'h00;
+logic [3:0] sr2 = 4'h0;
+logic [3:2] sr4 = 2'h0;
 logic [4:0] sr_idx;
-logic [7:0] cr [128];               // (the ones the logic reads stay registers; the rest are only read back:)
-logic [7:0] cr_rb [128];            // every CR's value for reads, in block RAM
-logic [7:0] sr_rb [32];             // ... and every SR's
-logic [7:0] cr_q, sr_q;             // the CR at cr_idx, the SR at sr_idx (a clock after either changes)
+// Unified 256 x 8 M10K readback RAM: 0x00..0x7F CR, 0x80..0x9F SR, 0xA0..0xBF AR, 0xC0..0xCF GR
+(* ramstyle = "M10K, no_rw_check" *) logic [7:0] vga_rb [256];
+logic [7:0] vga_q;
 logic [6:0] cr_idx;
-logic [7:0] gr [16];
+logic [1:0] gr4 = 2'h0;
+logic [3:0] gr6 = 4'h0;
 logic [3:0] gr_idx;
-logic [7:0] ar [32];
+logic [95:0] ar_pal = 96'd0;
+logic [7:0]  ar10 = 8'h00;
+logic [3:0]  ar14 = 4'h0;
 logic [5:0] ar_idx;                 // bit 5: PAS
 logic       ar_ff;                  // 0: the next 3C0 write is the index
 logic [7:0] dac_mask;
@@ -165,7 +188,22 @@ logic [23:0] cur_fgs, cur_bgs;      // the cursor's colour stacks (CR4A, CR4B), 
 logic [1:0]  fgs_p, bgs_p;          // ... their next byte (a read of CR45 resets them)
 logic [3:0] pll_widx, pll_ridx;
 logic       pll_half;               // the next PLL data byte is N
-logic [15:0] pll [16];              // {M, N}; index 0E one byte
+logic [15:0] pll_f [6];             // programmable PLL slots 2..7 ({M, N})
+logic [15:0] pll_a = 16'h0000;      // PLL slot A
+logic [7:0]  pll_e;                 // PLL control (0E, 1 byte)
+initial begin
+	for (int i = 0; i < 6; i++) pll_f[i] = 16'h0000;
+end
+function automatic logic [15:0] pll_rd(input logic [3:0] idx);
+	case (idx)
+		4'h0:    pll_rd = 16'h2861; // f0 25.06 MHz
+		4'h1:    pll_rd = 16'h3D62; // f1 28.19 MHz
+		4'h2, 4'h3, 4'h4, 4'h5, 4'h6, 4'h7: pll_rd = pll_f[3'(idx - 4'h2)];
+		4'hA:    pll_rd = pll_a;
+		4'hE:    pll_rd = {pll_e, 8'h00};
+		default: pll_rd = 16'h0000;
+	endcase
+endfunction
 logic [7:0] r46e8, r4ae8, r0102;
 logic [15:0] ge_cy, ge_cx;          // CUR_Y and CUR_X as written, for reads (the 864's other 8514
                                     // registers but GP_STAT are write-only: they read 0)
@@ -192,11 +230,10 @@ wire  vsync_q = vr_s[2];
 wire  vblank  = ~de_s[1];                       // 3DA bit 0: display disabled
 
 // ---- what the picture side needs (quasi-static) -------------------------------------------
-// the colour depth: the SDAC's command register (its input mode; 86Box's vid_ramdac_sdac.c). The 864's
-// CRTC counts its clock, VCLK: 8 bits a pixel one pixel each, in the SDAC's 2:1 mode (command 1x, with
-// CR67 1x) two; at 15 and 16 bits half a pixel, at 32 a quarter, VCLK twice the SDAC's clock (86Box's
-// Vision864), which is the pixel's at 15 and 16 bits, twice it at 32; at 24 bits packed (4x, 9x, Ex)
-// two thirds of a pixel, VCLK three quarters of the SDAC's clock, which is twice the pixel's
+// Colour depth from AT&T ATT20C498 / S3 SDAC command register (input mode). Vision864
+// CRTC counts VCLK: 8 bpp 1 pixel/VCLK (2:1 mode command 1x with CR67 1x: 2 pixels/VCLK);
+// 15/16 bpp 1/2 pixel, 32 bpp 1/4 pixel (VCLK = 2x SDAC clock); 24 bpp packed (4x, 9x, Ex)
+// 2/3 pixel (VCLK = 3/4 SDAC clock, which is 2x pixel clock).
 logic [2:0] depth;
 always_comb begin
 	case (sdac_cmd[7:4])
@@ -210,23 +247,24 @@ end
 assign v_depth = depth;
 // characters (of 8 VCLKs) to pixels: x 16, 8, 4, 2; at 24 bits x 16 / 3; in the text mode x 8, or x 9
 // with SR1 bit 0 clear (c << 3, plus c for the ninth dot)
-wire        txt  = ~gr[6][0];
-wire        txt9 = txt & ~sr[1][0];
+wire        txt  = ~gr6[0];
+wire        txt9 = txt & ~sr1[0];
 wire  [2:0] hsh = txt ? 3'd3 :
                   sdac_cmd[7:4] == 4'h1 || depth == 3'd4 ? 3'd4 : depth == 3'd0 ? 3'd3 : depth == 3'd3 ? 3'd1 : 3'd2;
 // the CRTC in characters, with the S3's overflow bits (CR5D, CR5E)
-wire  [9:0] ht_c = 10'(cr[7'h00]) + 10'd5 + {1'b0, cr[7'h5D][0], 8'd0};
-wire  [9:0] hd_c = 10'(cr[7'h01]) + 10'd1 + {1'b0, cr[7'h5D][1], 8'd0};
-wire  [9:0] hs_c = 10'(cr[7'h04]) + {1'b0, cr[7'h5D][4], 8'd0};
+wire  [9:0] ht_c = 10'(cr_low[0]) + 10'd5 + {1'b0, cr5D[0], 8'd0};
+wire  [9:0] hd_c = 10'(cr_low[1]) + 10'd1 + {1'b0, cr5D[1], 8'd0};
+wire  [9:0] hs_c = 10'(cr_low[4]) + {1'b0, cr5D[4], 8'd0};
 // (a sync end equal to its start is a whole count: 32 characters, 16 lines)
-wire [4:0] hsl5 = 5'(cr[7'h05][4:0] - cr[7'h04][4:0]);
-wire [3:0] vsl4 = 4'(cr[7'h11][3:0] - cr[7'h10][3:0]);
+wire [4:0] hsl5 = 5'(cr_low[5][4:0] - cr_low[4][4:0]);
+wire [3:0] vsl4 = 4'(cr11[3:0] - cr10[3:0]);
 wire [9:0] hl_c = hsl5 == 5'd0 ? 10'd32 : 10'(hsl5);
-// (quasi-static, so in three register stages: the shift, then the shift's value, then a third of it
-// as (v x 21846) >> 16, exact for v below 2^14)
+// Quasi-static CRTC horizontal pixel counts; share one x1/3 multiplier over 4 cycles
 logic [2:0]  hsh_q;
 logic        third_q, third_q2, txt9_q;
 logic [13:0] hv [4];
+logic [1:0]  hv_k = 2'd0;
+wire  [11:0] hv_div3 = 12'((30'(hv[hv_k]) * 30'd21846) >> 16);
 always_ff @(posedge clk) begin
 	hsh_q    <= hsh;
 	txt9_q   <= txt9;
@@ -236,42 +274,45 @@ always_ff @(posedge clk) begin
 	hv[1] <= 14'({4'd0, hd_c} << hsh_q) + (txt9_q ? {4'd0, hd_c} : 14'd0);
 	hv[2] <= 14'({4'd0, hs_c} << hsh_q) + (txt9_q ? {4'd0, hs_c} : 14'd0);
 	hv[3] <= 14'({4'd0, hl_c} << hsh_q) + (txt9_q ? {4'd0, hl_c} : 14'd0);
-	h_total <= third_q2 ? 12'((30'(hv[0]) * 30'd21846) >> 16) : 12'(hv[0]);
-	h_disp  <= third_q2 ? 12'((30'(hv[1]) * 30'd21846) >> 16) : 12'(hv[1]);
-	h_ss    <= third_q2 ? 12'((30'(hv[2]) * 30'd21846) >> 16) : 12'(hv[2]);
-	h_sl    <= third_q2 ? 12'((30'(hv[3]) * 30'd21846) >> 16) : 12'(hv[3]);
+	hv_k  <= hv_k + 2'd1;
+	case (hv_k)
+		2'd0:    h_total <= third_q2 ? hv_div3 : 12'(hv[0]);
+		2'd1:    h_disp  <= third_q2 ? hv_div3 : 12'(hv[1]);
+		2'd2:    h_ss    <= third_q2 ? hv_div3 : 12'(hv[2]);
+		default: h_sl    <= third_q2 ? hv_div3 : 12'(hv[3]);
+	endcase
 end
-assign v_total = {cr[7'h5E][0], cr[7'h07][5], cr[7'h07][0], cr[7'h06]} + 11'd2;
-assign v_disp  = {cr[7'h5E][1], cr[7'h07][6], cr[7'h07][1], cr[7'h12]} + 11'd1;
-assign v_ss    = {cr[7'h5E][4], cr[7'h07][7], cr[7'h07][2], cr[7'h10]};
+assign v_total = {cr5E[0], cr_low[7][5], cr_low[7][0], cr_low[6]} + 11'd2;
+assign v_disp  = {cr5E[1], cr_low[7][6], cr_low[7][1], cr12} + 11'd1;
+assign v_ss    = {cr5E[4], cr_low[7][7], cr_low[7][2], cr10};
 assign v_sl    = vsl4 == 4'd0 ? 5'd16 : {1'b0, vsl4};
 // (the text mode: character k is planes 0 and 1 at plane offset 2k (odd/even), VRAM bytes 8k and 8k + 1, so
 // the start is the character address x 8, and a row CR13 words, CR13 x 2 characters, x 16 bytes)
-assign v_start = txt ? 21'({cr[7'h0C], cr[7'h0D]}) << 3 : 21'({cr[7'h51][1:0], cr[7'h31][5:4], cr[7'h0C], cr[7'h0D]}) << 2;
-assign v_pitch = txt ? 12'({cr[7'h13], 4'b0000}) : 12'({cr[7'h51][5:4], cr[7'h13], 3'b000});
-logic [95:0] ar_pal;
-always_comb for (int i = 0; i < 16; i++) ar_pal[6 * i +: 6] = ar[i][5:0];
-assign v_txt = {txt, txt9, cr[7'h09][4:0], cr[7'h0A][4:0], cr[7'h0B][4:0], cr[7'h0A][5],
-                cr[7'h0E], cr[7'h0F], ar[16], ar[20][3:0], hd_c, ar_pal};
-assign v_screen_on = ~sr[1][5] & ar_idx[5];
+assign v_start = txt ? 21'({cr0C, cr0D}) << 3 : 21'({cr51[1:0], cr31[5:4], cr0C, cr0D}) << 2;
+assign v_pitch = txt ? 12'({cr13, 4'b0000}) : 12'({cr51[5:4], cr13, 3'b000});
+assign v_txt = {txt, txt9, cr09, cr0A[4:0], cr0B, cr0A[5],
+                cr0E, cr0F, ar10, ar14, hd_c, ar_pal};
+assign v_screen_on = ~sr1[5] & ar_idx[5];
 assign v_pix_mask  = dac_mask;
 // the dot clock: misc[3:2] 0 and 1 select f0 and f1, 3 the SDAC's f[CR42[2:0]]; or the SDAC's own
 // select, PLL control (0E) bit 5 with its bits 2:0. At 24 and 32 bits a pixel the pixel's is half of it
-wire  [3:0] clk_sel = pll[14][13]        ? {1'b0, pll[14][10:8]} :
-                      misc[3:2] == 2'd3 ? {1'b0, cr[7'h42][2:0]} : {3'd0, misc[2]};
-assign v_pll_m  = pll[clk_sel][14:8];
-assign v_pll_n  = {3'({1'b0, pll[clk_sel][6:5]} + (depth == 3'd3 || depth == 3'd4 ? 3'd1 : 3'd0)), pll[clk_sel][4:0]};
-assign v_cur_on = cr[7'h45][0];
-// (at 32 bits a pixel the position is in half pixels: 86Box's 864)
-wire  [10:0] cur_x_r = {cr[7'h46][2:0], cr[7'h47]};
+wire  [3:0]  clk_sel = pll_e[5]          ? {1'b0, pll_e[2:0]} :
+                       misc[3:2] == 2'd3 ? {1'b0, cr42} : {3'd0, misc[2]};
+wire  [15:0] pll_cur = pll_rd(clk_sel);
+wire  [15:0] pll_rv  = pll_rd(pll_ridx);
+assign v_pll_m  = pll_cur[14:8];
+assign v_pll_n  = {3'({1'b0, pll_cur[6:5]} + (depth == 3'd3 || depth == 3'd4 ? 3'd1 : 3'd0)), pll_cur[4:0]};
+assign v_cur_on = cr45_0;
+// At 32 bpp the Vision864 cursor X coordinate is in half-pixels
+wire  [10:0] cur_x_r = {cr46, cr47};
 assign v_cur_x  = depth == 3'd3 ? {1'b0, cur_x_r[10:1]} : cur_x_r;
-assign v_cur_y  = {cr[7'h48][2:0], cr[7'h49]};
-assign v_cur_base = {cr[7'h4C][2:0], cr[7'h4D]};
-assign v_cur_x11  = cr[7'h55][4];
+assign v_cur_y  = {cr48, cr49};
+assign v_cur_base = {cr4C, cr4D};
+assign v_cur_x11  = cr55[4];
 // the cursor's colours: at 8 bits a pixel CR0E the foreground, CR0F the background (the 801-864's; AIX's
 // X server sets them so); deeper, the CR4A/CR4B stacks' pixel values
-assign v_cur_fg   = depth == 3'd0 ? {16'd0, cr[7'h0E]} : cur_fgs;
-assign v_cur_bg   = depth == 3'd0 ? {16'd0, cr[7'h0F]} : cur_bgs;
+assign v_cur_fg   = depth == 3'd0 ? {16'd0, cr0E} : cur_fgs;
+assign v_cur_bg   = depth == 3'd0 ? {16'd0, cr0F} : cur_bgs;
 
 // the palette's second read port, in the picture's clock
 always_ff @(posedge clk_v) pal_vq <= palette[pal_vaddr];
@@ -291,10 +332,10 @@ always_comb begin
 end
 // the frame buffer: CR58 bit 4 on, the window CR58[1:0] (64 KB, 1, 2, 4 MB) at CR59/CR5A << 16,
 // aligned to its size
-wire  [1:0]  lfb_win  = cr[7'h58][1:0];
+wire  [1:0]  lfb_win  = cr58[1:0];
 // the 64 KB bank (CR31 bit 0 on): CR6A, or with CR6A 0 CR51[3:2] and CR35[3:0] (5 bits: 2 MB)
-wire  [4:0]  leg_bk   = ~cr[7'h31][0] ? 5'd0 : |cr[7'h6A][6:0] ? cr[7'h6A][4:0] : {cr[7'h51][2], cr[7'h35][3:0]};
-wire  [31:16] lfb_base = {cr[7'h59], cr[7'h5A]};
+wire  [4:0]  leg_bk   = ~cr31[0] ? 5'd0 : |cr6A ? cr6A[4:0] : {cr51[2], cr35};
+wire  [31:16] lfb_base = {cr59, cr5A};
 logic [31:16] lfb_mask;
 always_comb begin
 	case (lfb_win)
@@ -304,7 +345,7 @@ always_comb begin
 		default: lfb_mask = 16'hFFC0;     // 4 MB
 	endcase
 end
-wire lfb_hit = mem_on && cr[7'h58][4] && ((pci_addr[31:16] & lfb_mask) == (lfb_base & lfb_mask));
+wire lfb_hit = mem_on && cr58[4] && ((pci_addr[31:16] & lfb_mask) == (lfb_base & lfb_mask));
 // (a 64 KB window is the bank's 64 KB, as the VGA window's below: s3.sys puts it at A0000 to reach the screen
 // with the engine's MMIO off)
 wire [21:0] lfb_off = lfb_win == 2'd0 ? {1'b0, leg_bk, pci_addr[15:0]} : pci_addr[21:0] & {~lfb_mask[21:16], 16'hFFFF};
@@ -312,14 +353,14 @@ wire [21:0] lfb_off = lfb_win == 2'd0 ? {1'b0, leg_bk, pci_addr[15:0]} : pci_add
 // address in it is its offset in the window (17 bits); a byte of it goes to the planes as the sequencer and
 // the graphics controller say (leg_*, below); the frame buffer's window first where both match
 wire        leg_in  = pci_addr[31:17] == 15'h0005 &&
-                      (gr[6][3:2] == 2'd0 || (gr[6][3:2] == 2'd1 && !pci_addr[16]) ||
-                       (gr[6][3:2] == 2'd2 && pci_addr[16:15] == 2'b10) || (gr[6][3:2] == 2'd3 && pci_addr[16:15] == 2'b11));
+                      (gr6[3:2] == 2'd0 || (gr6[3:2] == 2'd1 && !pci_addr[16]) ||
+                       (gr6[3:2] == 2'd2 && pci_addr[16:15] == 2'b10) || (gr6[3:2] == 2'd3 && pci_addr[16:15] == 2'b11));
 // the engine's memory-mapped registers (CR53 bit 4, the 864's MMIO): A0000-A7FFF PIX_TRANS (E2E8), A8000-AFFFF
 // the ports 8000-FFFF (A8000 + port - 8000), in place of the VGA's window there; NT's s3.sys draws through them
-wire        mmio_hit = mem_on && cr[7'h53][4] && pci_addr[31:16] == 16'h000A && !lfb_hit;
+wire        mmio_hit = mem_on && cr53_4 && pci_addr[31:16] == 16'h000A && !lfb_hit;
 wire [15:0] ap       = !(is_mem && mmio_hit) ? port : pci_addr[15] ? {1'b1, pci_addr[14:2], 2'b00} : 16'hE2E8;
 wire        leg_hit = mem_on && misc[1] && leg_in && !lfb_hit && !mmio_hit;
-wire [16:0] leg_off = {pci_addr[16] & ~gr[6][3], pci_addr[15] & ~(gr[6][3] & gr[6][2]), pci_addr[14:0]};
+wire [16:0] leg_off = {pci_addr[16] & ~gr6[3], pci_addr[15] & ~(gr6[3] & gr6[2]), pci_addr[14:0]};
 assign mem_hit = lfb_hit | leg_hit | mmio_hit;
 
 // ---- the access: I/O a byte at a time; memory to VRAM ------------------------------------
@@ -345,17 +386,17 @@ endfunction
 // CR6A (or, with CR6A 0, CR51[3:2] and CR35[3:0]) of VRAM: NT's s3.sys turns the linear window off (CR58
 // bit 4) and draws the screen through A0000 a bank at a time (banks only in the linear addressing here)
 wire [16:0] leg_a   = {leg_off[16:2], k};
-wire        leg_c4  = sr[4][3] | cr[7'h31][3];
-wire        leg_oe  = ~sr[4][3] & ~sr[4][2];
-wire        leg_hi  = ~sr[2][0] & ~sr[2][1];
-wire [1:0]  leg_p   = leg_c4 ? leg_a[1:0] : leg_oe ? {leg_hi, leg_a[0]} : gr[4][1:0];
+wire        leg_c4  = sr4[3] | cr31[3];
+wire        leg_oe  = ~sr4[3] & ~sr4[2];
+wire        leg_hi  = ~sr2[0] & ~sr2[1];
+wire [1:0]  leg_p   = leg_c4 ? leg_a[1:0] : leg_oe ? {leg_hi, leg_a[0]} : gr4;
 wire [20:0] leg_vb  = leg_c4 ? {leg_bk[4:0] + {4'd0, leg_a[16]}, leg_a[15:0]} :                     // the VRAM byte
                       leg_oe ? {2'b00, leg_a[16:1], 1'b0, leg_p} : {2'b00, leg_a, leg_p};
-wire        leg_wen = leg_c4 || leg_oe ? sr[2][{1'b0, leg_p}] : |sr[2][3:0];
-wire [3:0]  leg_be  = leg_c4 || leg_oe || !we ? (4'b1000 >> leg_vb[1:0]) : {sr[2][0], sr[2][1], sr[2][2], sr[2][3]};
+wire        leg_wen = leg_c4 || leg_oe ? sr2[leg_p] : |sr2;
+wire [3:0]  leg_be  = leg_c4 || leg_oe || !we ? (4'b1000 >> leg_vb[1:0]) : {sr2[0], sr2[1], sr2[2], sr2[3]};
 // a write to plane 2's first 8 KB (the font: 256 characters x 32 lines) goes to the font's copy too
 wire [16:0] leg_o   = leg_c4 ? {2'b00, leg_a[16:2]} : leg_oe ? {leg_a[16:1], 1'b0} : leg_a;
-wire        leg_fw  = (leg_c4 || leg_oe) ? (leg_p == 2'd2) : sr[2][2];
+wire        leg_fw  = (leg_c4 || leg_oe) ? (leg_p == 2'd2) : sr2[2];
 logic [7:0] font [8192];
 always_ff @(posedge clk) if (ast == A_LEG && we && leg_wen && leg_fw && leg_o[16:13] == 4'd0) font[leg_o[12:0]] <= bw;
 always_ff @(posedge clk_v) font_vq <= font[font_vaddr];
@@ -364,28 +405,28 @@ logic [7:0] rb;                     // the byte a read returns (combinational, f
 always_comb begin
 	rb = 8'hFF;
 	if (bp == 16'h03C0)                 rb = {2'b00, ar_idx};
-	else if (bp == 16'h03C1)            rb = ar[ar_idx[4:0]];
+	else if (bp == 16'h03C1)            rb = vga_q;
 	else if (bp == 16'h03C2)            rb = {vint, 7'h00};                    // input status 0
 	else if (bp == 16'h03C3)            rb = 8'h01;
 	else if (bp == 16'h03C4)            rb = {3'd0, sr_idx};
-	else if (bp == 16'h03C5)            rb = sr_q;
-	// (3C6 with RS2 the command register; without, the mask, or after four reads in a row of it 00 00 70
-	// (the SDAC's ID) and then the command register: the ATT20C490 family's hidden access, 86Box's)
-	else if (bp == 16'h03C6)            rb = cr[7'h55][0] ? sdac_cmd :
+	else if (bp == 16'h03C5)            rb = vga_q;
+	// 3C6 with RS2 selects command register; without RS2, DAC mask, or after four consecutive reads
+	// 00 00 70 (AT&T ATT20C490/SDAC ID) and then command register
+	else if (bp == 16'h03C6)            rb = cr55[0] ? sdac_cmd :
 	                                         sdac_magic == 3'd0 ? dac_mask : sdac_magic == 3'd3 ? 8'h70 :
 	                                         sdac_magic == 3'd4 ? sdac_cmd : 8'h00;
-	else if (bp == 16'h03C7)            rb = cr[7'h55][0] ? {4'd0, pll_ridx} : {6'd0, dac_rstate, dac_rstate};
-	else if (bp == 16'h03C8)            rb = cr[7'h55][2] ? {4'h0, monitor_id} : cr[7'h55][0] ? {4'd0, pll_widx} : dac_widx;
-	else if (bp == 16'h03C9)            rb = cr[7'h55][0] ? (pll_half ? pll[pll_ridx][7:0] : pll[pll_ridx][15:8])
+	else if (bp == 16'h03C7)            rb = cr55[0] ? {4'd0, pll_ridx} : {6'd0, dac_rstate, dac_rstate};
+	else if (bp == 16'h03C8)            rb = cr55[2] ? {4'h0, monitor_id} : cr55[0] ? {4'd0, pll_widx} : dac_widx;
+	else if (bp == 16'h03C9)            rb = cr55[0] ? (pll_half ? pll_rv[7:0] : pll_rv[15:8])
 	                                       : {2'b00, dac_rc == 2'd0 ? pal_q[17:12] : dac_rc == 2'd1 ? pal_q[11:6] : pal_q[5:0]};
 	else if (bp == 16'h03CC)            rb = misc;
 	else if (bp == 16'h03CE)            rb = {4'd0, gr_idx};
-	else if (bp == 16'h03CF)            rb = gr[gr_idx];
+	else if (bp == 16'h03CF)            rb = vga_q;
 	else if (bp == crt_base + 16'h4)    rb = {1'b0, cr_idx};
-	// (CR00-07 and the straps CR36/37 from their registers: a reset sets them, and CR11's protect bit
-	// can refuse a write; the rest from the copy)
-	else if (bp == crt_base + 16'h5)    rb = cr_idx == 7'h30 ? 8'hC0 : cr_idx <= 7'h07 ? cr[{4'd0, cr_idx[2:0]}] :
-	                                         cr_idx == 7'h36 ? cr[7'h36] : cr_idx == 7'h37 ? cr[7'h37] : cr_q;
+	// CR00-07, straps CR36/37, and BAR0-backed CR59/5A read from registers; the rest from vga_rb
+	else if (bp == crt_base + 16'h5)    rb = cr_idx == 7'h30 ? 8'hC0 : cr_idx <= 7'h07 ? cr_low[cr_idx[2:0]] :
+	                                         cr_idx == 7'h36 ? cr36 : cr_idx == 7'h37 ? cr37 :
+	                                         cr_idx == 7'h59 ? cr59 : cr_idx == 7'h5A ? cr5A : vga_q;
 	// input status 1; 3DB, not decoded, answers the same (the chip's one read byte on every lane): AIX's
 	// X server polls the retrace with a halfword read of 3DA and tests the low byte, 3DB's
 	else if (bp == crt_base + 16'hA ||
@@ -408,7 +449,6 @@ end
 
 // ---- the graphics engine, and VRAM shared by it and the CPU's frame buffer accesses ----------
 wire        ge_reg_b = bp[15] && bp[15:10] <= 6'h2F && (bp[9:0] == 10'h2E8 || bp[9:0] == 10'h2E9);
-logic       ge_busy, pt_ready;
 logic       l_req, l_we, l_ack;
 logic [20:2] l_addr;
 logic [3:0] l_be;
@@ -417,7 +457,7 @@ logic       e_req, e_we, e_ack;
 logic [20:2] e_addr;
 logic [3:0] e_be;
 logic [31:0] e_wdata;
-wire  [12:0] ge_pitch = {cr[7'h51][5:4], cr[7'h13], 3'b000};   // the engine takes its low 12 bits (Quartus 17 cannot slice a concatenation)
+wire  [12:0] ge_pitch = {cr51[5:4], cr13, 3'b000};   // the engine takes its low 12 bits (Quartus 17 cannot slice a concatenation)
 IBMRS6K7248_s3ge engine (
 	.clk, .reset,
 	.r_we(ast == A_IO && we && ge_reg_b && !ge_busy), .r_idx(bp[15:10]), .r_hi(bp[0]), .r_data(bw),
@@ -425,7 +465,7 @@ IBMRS6K7248_s3ge engine (
 	.pt_valid(ast == A_PT), .pt_data({pt_w[7:0], pt_w[15:8], pt_w[23:16], pt_w[31:24]}), .pt_ready,
 	.bus32(ge_bus32), .bus8(ge_bus8), .rd_mode(ge_rd_mode), .rd_valid(ge_rd_valid), .rd_data(ge_rd_data), .rd_take(ast == A_PR && ge_rd_valid),
 	.busy(ge_busy), .pitch(ge_pitch[11:0]),
-	.psz(cr[7'h50][5:4] == 2'b01 ? 2'd1 : cr[7'h50][5:4] == 2'b11 ? 2'd2 : 2'd0),   // CR50: bytes a pixel
+	.psz(cr50 == 2'b01 ? 2'd1 : cr50 == 2'b11 ? 2'd2 : 2'd0),   // CR50: bytes a pixel
 	.v_req(e_req), .v_we(e_we), .v_addr(e_addr), .v_be(e_be), .v_wdata(e_wdata), .v_ack(e_ack), .v_rdata
 );
 // the arbiter: whoever asks first keeps VRAM until answered; the CPU first if both
@@ -450,17 +490,24 @@ assign e_ack   = v_ack & own_e;
 // palette reads: the colour at the read index
 always_ff @(posedge clk) pal_q <= palette[dac_ridx];
 
-// the CR and SR copies for reads: written with the registers (a byte of an I/O write in A_IO), read at
-// the index (set by an earlier access)
+// Unified CR/SR/AR/GR readback RAM
 initial begin
-	for (int i = 0; i < 128; i++) cr_rb[i] = 8'h00;
-	for (int i = 0; i < 32; i++) sr_rb[i] = 8'h00;
+	for (int i = 0; i < 256; i++) vga_rb[i] = 8'h00;
 end
+wire [7:0] vga_ra = (ap == 16'h03C0) ? {3'b101, ar_idx[4:0]} :
+                    (ap == 16'h03C4) ? {3'b100, sr_idx} :
+                    (ap == 16'h03CC) ? {4'b1100, gr_idx} :
+                                       {1'b0, cr_idx};
+wire       vga_we = (ast == A_IO) && we && !(ge_reg_b && ge_busy) &&
+                    ((bp == crt_base + 16'h5) || (bp == 16'h03C5) ||
+                     (bp == 16'h03C0 && ar_ff) || (bp == 16'h03CF));
+wire [7:0] vga_wa = (bp == 16'h03C0) ? {3'b101, ar_idx[4:0]} :
+                    (bp == 16'h03C5) ? {3'b100, sr_idx} :
+                    (bp == 16'h03CF) ? {4'b1100, gr_idx} :
+                                       {1'b0, cr_idx};
 always_ff @(posedge clk) begin
-	if (ast == A_IO && we && bp == crt_base + 16'h5) cr_rb[cr_idx] <= bw;
-	if (ast == A_IO && we && bp == 16'h03C5)         sr_rb[sr_idx] <= bw;
-	cr_q <= cr_rb[cr_idx];
-	sr_q <= sr_rb[sr_idx];
+	if (vga_we) vga_rb[vga_wa] <= bw;
+	vga_q <= vga_rb[vga_ra];
 end
 
 always_ff @(posedge clk) begin
@@ -468,14 +515,14 @@ always_ff @(posedge clk) begin
 
 	// the vertical interrupt: set at the start of vertical sync while CR11 bit 4 is 1,
 	// held clear while it is 0, cleared by a 42E8 write with bit 0
-	if (!cr[7'h11][4]) vint <= 1'b0;
+	if (!cr11[4]) vint <= 1'b0;
 	else if (vsync & ~vsync_q) vint <= 1'b1;
 
-	// BAR0 (PCI 10) is the linear window's base, CR59 and CR5A bit 7 (8 MB aligned, as 86Box's S3 has it):
+	// BAR0 (PCI 10) is the linear window's base, CR59 and CR5A bit 7 (8 MB aligned):
 	// Sun's VOF sizes and assigns it, and its 864 driver maps the frame buffer through it
 	if (cfg_sel & cfg_we && cfg_reg == 6'h04) begin
-		if (cfg_be[2]) cr[7'h5A] <= {cfg_wdata[23], 7'd0};
-		if (cfg_be[3]) cr[7'h59] <= cfg_wdata[31:24];
+		if (cfg_be[2]) cr5A <= {cfg_wdata[23], 7'd0};
+		if (cfg_be[3]) cr59 <= cfg_wdata[31:24];
 	end
 
 	case (ast)
@@ -576,29 +623,42 @@ always_ff @(posedge clk) begin
 				// the writes
 				if (bp == 16'h03C0) begin
 					if (!ar_ff) ar_idx <= bw[5:0];
-					else ar[ar_idx[4:0]] <= bw;
+					else begin
+						if (!ar_idx[4]) ar_pal[6 * ar_idx[3:0] +: 6] <= bw[5:0];
+						else if (ar_idx[3:0] == 4'd0) ar10 <= bw;
+						else if (ar_idx[3:0] == 4'd4) ar14 <= bw[3:0];
+					end
 					ar_ff <= ~ar_ff;
 				end
 				if (bp == 16'h03C2) misc <= bw;
 				if (bp == 16'h03C4) sr_idx <= bw[4:0];
-				if (bp == 16'h03C5) sr[sr_idx] <= bw;
+				if (bp == 16'h03C5) begin
+					if (sr_idx == 5'd1) sr1 <= bw;
+					if (sr_idx == 5'd2) sr2 <= bw[3:0];
+					if (sr_idx == 5'd4) sr4 <= bw[3:2];
+				end
 				if (bp == 16'h03C6) begin
-					if (cr[7'h55][0] || sdac_magic == 3'd4) sdac_cmd <= bw; else dac_mask <= bw;
+					if (cr55[0] || sdac_magic == 3'd4) sdac_cmd <= bw; else dac_mask <= bw;
 					if (sdac_magic == 3'd4) sdac_magic <= 3'd0;
 				end
 				if (bp == 16'h03C7) begin
-					if (cr[7'h55][0]) begin pll_ridx <= bw[3:0]; pll_half <= 1'b0; end
+					if (cr55[0]) begin pll_ridx <= bw[3:0]; pll_half <= 1'b0; end
 					else begin dac_ridx <= bw; dac_rc <= 2'd0; dac_rstate <= 1'b1; end
 				end
 				if (bp == 16'h03C8) begin
-					if (cr[7'h55][0]) begin pll_widx <= bw[3:0]; pll_half <= 1'b0; end
+					if (cr55[0]) begin pll_widx <= bw[3:0]; pll_half <= 1'b0; end
 					else begin dac_widx <= bw; dac_wc <= 2'd0; dac_rstate <= 1'b0; end
 				end
 				if (bp == 16'h03C9) begin
-					if (cr[7'h55][0]) begin
+					if (cr55[0]) begin
 						// (f0 and f1 are fixed; 8, 9, B-D, F do not exist)
-						if ((pll_widx >= 4'h2 && pll_widx <= 4'h7) || pll_widx == 4'hA || pll_widx == 4'hE) begin
-							if (!pll_half) pll[pll_widx][15:8] <= bw; else pll[pll_widx][7:0] <= bw;
+						if (pll_widx >= 4'h2 && pll_widx <= 4'h7) begin
+							if (!pll_half) pll_f[3'(pll_widx - 4'h2)][15:8] <= bw;
+							else           pll_f[3'(pll_widx - 4'h2)][7:0]  <= bw;
+						end else if (pll_widx == 4'hA) begin
+							if (!pll_half) pll_a[15:8] <= bw; else pll_a[7:0] <= bw;
+						end else if (pll_widx == 4'hE && !pll_half) begin
+							pll_e <= bw;
 						end
 						// index 0E takes one byte; the others M then N, then the next index
 						if (pll_half || pll_widx == 4'hE) begin pll_half <= 1'b0; pll_widx <= pll_widx + 4'd1; end
@@ -617,7 +677,10 @@ always_ff @(posedge clk) begin
 					end
 				end
 				if (bp == 16'h03CE) gr_idx <= bw[3:0];
-				if (bp == 16'h03CF) gr[gr_idx] <= bw;
+				if (bp == 16'h03CF) begin
+					if (gr_idx == 4'd4) gr4 <= bw[1:0];
+					if (gr_idx == 4'd6) gr6 <= bw[3:0];
+				end
 				if (bp == crt_base + 16'h4) cr_idx <= bw[6:0];
 				if (bp == crt_base + 16'h5 && cr_idx == 7'h4A) begin
 					if (fgs_p == 2'd0) cur_fgs[7:0] <= bw;
@@ -633,8 +696,46 @@ always_ff @(posedge clk) begin
 				end
 				if (bp == crt_base + 16'h5) begin
 					// CR11 bit 7 protects CR00-CR07 (but CR07 bit 4)
-					if (!(cr[7'h11][7] && cr_idx <= 7'h07)) cr[cr_idx] <= bw;
-					else if (cr_idx == 7'h07) cr[7'h07][4] <= bw[4];
+					if (cr_idx <= 7'h07) begin
+						if (!cr11[7]) cr_low[cr_idx[2:0]] <= bw;
+						else if (cr_idx == 7'h07) cr_low[7][4] <= bw[4];
+					end else case (cr_idx)
+						7'h09: cr09   <= bw[4:0];
+						7'h0A: cr0A   <= bw[5:0];
+						7'h0B: cr0B   <= bw[4:0];
+						7'h0C: cr0C   <= bw;
+						7'h0D: cr0D   <= bw;
+						7'h0E: cr0E   <= bw;
+						7'h0F: cr0F   <= bw;
+						7'h10: cr10   <= bw;
+						7'h11: cr11   <= bw;
+						7'h12: cr12   <= bw;
+						7'h13: cr13   <= bw;
+						7'h31: cr31   <= bw;
+						7'h32: cr32_4 <= bw[4];
+						7'h35: cr35   <= bw[3:0];
+						7'h36: cr36   <= bw;
+						7'h37: cr37   <= bw;
+						7'h42: cr42   <= bw[2:0];
+						7'h45: cr45_0 <= bw[0];
+						7'h46: cr46   <= bw[2:0];
+						7'h47: cr47   <= bw;
+						7'h48: cr48   <= bw[2:0];
+						7'h49: cr49   <= bw;
+						7'h4C: cr4C   <= bw[2:0];
+						7'h4D: cr4D   <= bw;
+						7'h50: cr50   <= bw[5:4];
+						7'h51: cr51   <= bw[5:0];
+						7'h53: cr53_4 <= bw[4];
+						7'h55: cr55   <= bw;
+						7'h58: cr58   <= bw;
+						7'h59: cr59   <= bw;
+						7'h5A: cr5A   <= bw;
+						7'h5D: cr5D   <= bw;
+						7'h5E: cr5E   <= bw;
+						7'h6A: cr6A   <= bw[6:0];
+						default: ;
+					endcase
 				end
 				if (bp == 16'h42E8 && bw[0]) vint <= 1'b0;
 				if (bp == 16'h46E8) r46e8 <= bw;
@@ -651,17 +752,17 @@ always_ff @(posedge clk) begin
 			if (!we && bp == crt_base + 16'h5 && cr_idx == 7'h45) begin fgs_p <= 2'd0; bgs_p <= 2'd0; end
 			// the SDAC's reads of 3C6 in a row; any other DAC access starts again
 			if (bp >= 16'h03C6 && bp <= 16'h03C9) begin
-				if (bp == 16'h03C6 && !cr[7'h55][0]) begin
+				if (bp == 16'h03C6 && !cr55[0]) begin
 					if (!we) sdac_magic <= sdac_magic == 3'd4 ? 3'd0 : sdac_magic + 3'd1;
 				end
 				else sdac_magic <= 3'd0;
 			end
 			// palette reads advance the component, then the index
-			if (!we && bp == 16'h03C9 && !cr[7'h55][0]) begin
+			if (!we && bp == 16'h03C9 && !cr55[0]) begin
 				if (dac_rc == 2'd2) begin dac_rc <= 2'd0; dac_ridx <= dac_ridx + 8'd1; end
 				else dac_rc <= dac_rc + 2'd1;
 			end
-			if (!we && bp == 16'h03C9 && cr[7'h55][0]) begin
+			if (!we && bp == 16'h03C9 && cr55[0]) begin
 				if (pll_half || pll_ridx == 4'hE) begin pll_half <= 1'b0; pll_ridx <= pll_ridx + 4'd1; end
 				else pll_half <= 1'b1;
 			end
@@ -680,15 +781,18 @@ always_ff @(posedge clk) begin
 		sdac_cmd <= 8'h00; sdac_magic <= 3'd0; pll_widx <= '0; pll_ridx <= '0; pll_half <= 1'b0;
 		fgs_p <= 2'd0; bgs_p <= 2'd0; cur_fgs <= 24'hFFFFFF; cur_bgs <= 24'h000000;
 		r46e8 <= 8'h00; r4ae8 <= 8'h00; r0102 <= 8'h00; vint <= 1'b0;
-		for (int i = 0; i < 128; i++) cr[i] <= 8'h00;
-		cr[7'h36] <= 8'h8E;                      // the straps: 2 MB (an open question: docs/s3_design.md 5)
-		pll[0] <= 16'h2861;                      // f0 25.06 MHz, f1 28.19 (the SDAC's fixed clocks, as XFree86 reads them)
-		pll[1] <= 16'h3D62;
-		pll[14] <= 16'h0000;                     // PLL control: the clock select from the pins
-		cr[7'h37] <= 8'h0F;
+		for (int i = 0; i < 8; i++) cr_low[i] <= 8'h00;
+		cr09 <= '0; cr0A <= '0; cr0B <= '0; cr0C <= '0; cr0D <= '0; cr0E <= '0; cr0F <= '0;
+		cr10 <= '0; cr11 <= '0; cr12 <= '0; cr13 <= '0; cr31 <= '0; cr32_4 <= 1'b0; cr35 <= '0;
+		cr42 <= '0; cr45_0 <= 1'b0; cr46 <= '0; cr47 <= '0; cr48 <= '0; cr49 <= '0; cr4C <= '0; cr4D <= '0;
+		cr50 <= '0; cr51 <= '0; cr53_4 <= 1'b0; cr55 <= '0; cr58 <= '0; cr59 <= '0; cr5A <= '0;
+		cr5D <= '0; cr5E <= '0; cr6A <= '0;
+		cr36 <= 8'h8E;                           // the straps: 2 MB (docs/s3_design.md 5)
+		pll_e <= 8'h00;                          // PLL control: clock select from pins
+		cr37 <= 8'h0F;
 	end
 end
 
-assign irq = vint & ~cr[7'h11][5] & cr[7'h32][4];
+assign irq = vint & ~cr11[5] & cr32_4;
 
 endmodule
