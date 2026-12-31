@@ -422,7 +422,9 @@ always @(posedge clk_mem) begin
 	cpu_reset_m <= reset_in[2] | ~locked_m[1] | rom_dl | ~rom_loaded;
 	mem_reset_m <= ~locked_m[1] | (reset_in[2] & ~rom_dl) | (rom_rst_cnt != 4'd0);
 end
-assign ioctl_wait = rom_up_busy | (rom_rst_cnt != 4'd0) | mem_reset_m;
+// Never assert ioctl_wait (HPS_BUS[37]) before rom_dl starts: Main_MiSTer holds RESET=1
+// during core init/CONF_STR/ioctl setup, so gating ioctl_wait on bare mem_reset_m deadlocks HPS.
+assign ioctl_wait = rom_up_busy | (rom_rst_cnt != 4'd0) | (rom_dl & mem_reset_m);
 
 // the settings the machine runs with: the OSD's, taken while the machine is in reset (Apply and
 // reset, the board's reset, a core load, a ROM load). "Changes pending" while an OSD setting differs:
