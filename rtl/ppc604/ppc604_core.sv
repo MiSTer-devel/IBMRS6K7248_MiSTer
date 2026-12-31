@@ -1762,6 +1762,12 @@ wire [4:0]  wb_br_bo_w     = (wb_q.insn[31:26] == 6'd18) ? 5'b10100 :
                              (wb_q.orig_br == 2'(BR_CTR)) ? (wb_q.insn[25:21] | 5'b00100) :
                                                             wb_q.insn[25:21];
 
+// D2 pre-fetch read address for single 64x32 sync-read SDP M10K in u_spr_pmu_wb (0..15 SR, 16..31 BAT, 32..35 SPRG)
+wire [9:0]  d2_spr_w       = {d2_q.insn[15:11], d2_q.insn[20:16]};
+wire [5:0]  d2_ram_raddr   = (d2_q.sys_op == 5'(SYS_MFSR)) ? {2'b00, d2_q.sr_idx} :
+                             (d2_spr_w[9:4] == 6'b100001)  ? {2'b01, d2_spr_w[3:0]} :
+                                                             {4'b1000, d2_spr_w[1:0]};
+
 ppc604_spr_pmu_wb u_spr_pmu_wb (
 	.clk               (clk),
 	.reset             (reset),
@@ -1789,6 +1795,7 @@ ppc604_spr_pmu_wb u_spr_pmu_wb (
 	.wb_crbb           (wb_q.insn[15:11]),
 	.wb_crtt           (wb_q.insn[9:6]),
 	.wb_sr_idx         (wb_q.sr_idx),
+	.wb_ram_raddr      (d2_ram_raddr),
 	.wb_op_a           (wb_q.aux32),
 	.wb_op_b           (wb_q.aux32),
 	.wb_stwcx_ok       (stwcx_ok_q),
@@ -2750,6 +2757,9 @@ always_ff @(posedge clk) begin
 			$fatal(1, "ppc604_core: d1_stall_clr mismatch when ~d1_fast_free");
 		if (wb_spr_bat_we & wb_spr_sr_we)
 			$fatal(1, "ppc604_core: simultaneous bat_we and sr_we");
+		if ((wb_spr_v_q & ~flush_spr_q) & d2_v & wb_q.is_sys &
+		    (((wb_sys_op_q == 5'(SYS_MTSPR)) & wb_spr_idx_q[4]) | (wb_sys_op_q == 5'(SYS_MTSR))))
+			$fatal(1, "ppc604_core: non-empty D2 behind serializing mtsprg/mtbat/mtsr (M10K RDW safety)");
 		if (is_v & is_dec.rc_rd & (is_dec.frb_rd | is_is_fpu | is_is_fsys | is_dec.mem_fp))
 			$fatal(1, "ppc604_core: rc_rd overlapped frb_rd/fpu/fsys/mem_fp pc=%08x insn=%08x", is_pkt.pc, is_pkt.insn);
 		if (is_v & (is_dec.upd | is_dec.rd_wr) & (is_dec.cop == CK_ZERO))

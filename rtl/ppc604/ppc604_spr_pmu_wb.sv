@@ -53,6 +53,7 @@ module ppc604_spr_pmu_wb
 	input  logic [4:0]  wb_crbb,
 	input  logic [3:0]  wb_crtt,
 	input  logic [3:0]  wb_sr_idx,
+	input  logic [5:0]  wb_ram_raddr,    // D2 pre-fetch addr for sync M10K (0..15 SR, 16..31 BAT, 32..35 SPRG)
 	input  logic [31:0] wb_op_a,         // mtspr / mtmsr / mtcrf / mtsr value
 	input  logic [31:0] wb_op_b,         // tlbie EA
 	input  logic        wb_stwcx_ok,
@@ -208,13 +209,14 @@ localparam int MSR_PM  = 2;
 logic        mode_604e_q;
 logic [31:0] msr, cr, xer, lr, ctr, fpscr;
 logic [31:0] srr0, srr1, dar, dsisr, sdr1;
-logic [31:0] sprg [4];
+// Single reset-free 64x32 sync-read SDP M10K for SR[0..15] (0..15), BAT[0..15] (16..31), SPRG[0..3] (32..35).
+// All writes to SR/BAT/SPRG are serializing in ppc604_core (zero same-edge RDW hazard).
+(* ramstyle = "M10K, no_rw_check" *) logic [31:0] spr_ram [0:63];
+logic [31:0] spr_ram_q;
 logic [31:0] dec_r, tbl, tbu;
 logic        dec_pending;
 logic [31:0] hid0, ear, iabr, dabr;
 logic [3:0]  pir;
-logic [31:0] bat [16];
-logic [31:0] sr  [16];
 
 // PMU registers (PMC3/PMC4/MMCR1 active in 604e mode)
 logic [31:0] mmcr0, mmcr1;
@@ -286,8 +288,8 @@ assign spr_illegal = (sys_is_mfspr | sys_is_mtspr) & ~spr_known_of(wb_spr, sys_i
 
 // ---- Shallow 4-group SPR / system-register read mux ----
 logic [31:0] spr_grp_a, spr_grp_b1, spr_grp_b2, spr_grp_pmu, spr_rdata;
-wire  [31:0] bat_rd     = bat[wb_spr[3:0]];
-wire  [31:0] sr_rd      = sr[wb_sr_idx];
+wire  [31:0] bat_rd     = spr_ram_q;
+wire  [31:0] sr_rd      = spr_ram_q;
 
 always_comb begin
 	spr_grp_a   = 32'd0;
@@ -311,7 +313,7 @@ always_comb begin
 	case (wb_spr[4:0])
 		5'd12, 5'd28: spr_grp_b1 = tbl;
 		5'd13, 5'd29: spr_grp_b1 = tbu;
-		5'd16, 5'd17, 5'd18, 5'd19: spr_grp_b1 = sprg[wb_spr[1:0]];
+		5'd16, 5'd17, 5'd18, 5'd19: spr_grp_b1 = spr_ram_q;
 		5'd26: spr_grp_b1 = ear;
 		5'd31: spr_grp_b1 = pvr_val;
 		default: spr_grp_b1 = 32'd0;
@@ -689,29 +691,42 @@ wire exc_wr_dsi   = wb_valid & ~checkstop_q & ~wb_is_sys & exc_set_dar_dsi;
 wire exc_clr_dec  = ~checkstop_q & exc_is_dec;
 wire exc_clr_pmu  = ~checkstop_q & exc_is_pmu;
 
-// Reset-free architectural data registers (MPC604UM Table 2-17: undefined at HRESET;
-// eliminates reset fanout and static zero BAT bits across ~1,200 FFs!).
+// Single reset-free 64x32 sync-read SDP M10K for SR[0..15], BAT[0..15], SPRG[0..3]
+wire        spr_is_bat_w  = (wb_spr[9:4] == 6'b100001);
+wire        spr_is_sprg_w = (wb_spr[9:2] == 8'b01000100);
+wire        spr_ram_we    = (wb_commit_no_spr & sys_is_mtsr) |
+                            (mtspr_commit & (spr_is_bat_w | spr_is_sprg_w));
+wire [5:0]  spr_ram_waddr = sys_is_mtsr  ? {2'b00, wb_sr_idx} :
+                            spr_is_bat_w ? {2'b01, wb_spr[3:0]} :
+                                           {4'b1000, wb_spr[1:0]};
+wire [31:0] spr_ram_wdata = (mtspr_commit & spr_is_bat_w)
+                            ? (wb_op_a & (wb_spr[0] ? 32'hFFFE007B : 32'hFFFE1FFF))
+                            : wb_op_a;
+
+always_ff @(posedge clk) begin
+	if (spr_ram_we) spr_ram[spr_ram_waddr] <= spr_ram_wdata;
+	spr_ram_q <= spr_ram[wb_ram_raddr];
+end
+
+// Reset-free architectural data registers (MPC604UM Table 2-17: undefined at HRESET)
 always_ff @(posedge clk) begin
 	if (wb_commit_no_spr & sys_is_mtsr) begin
-		sr[wb_sr_idx] <= wb_op_a;
-		sr_widx       <= wb_sr_idx;
-		sr_wdata      <= wb_op_a;
+		sr_widx  <= wb_sr_idx;
+		sr_wdata <= wb_op_a;
 	end
 	if (wb_commit_no_spr & sys_is_tlbie) begin
 		tlbie_ea <= wb_op_b;
 	end
 
 	if (mtspr_commit) begin
-		if (wb_spr[9:4] == 6'b100001) begin
-			bat[wb_spr[3:0]] <= wb_op_a & (wb_spr[0] ? 32'hFFFE007B : 32'hFFFE1FFF);
-			bat_wdata        <= wb_op_a & (wb_spr[0] ? 32'hFFFE007B : 32'hFFFE1FFF);
-			bat_widx         <= wb_spr[3:0];
+		if (spr_is_bat_w) begin
+			bat_wdata <= wb_op_a & (wb_spr[0] ? 32'hFFFE007B : 32'hFFFE1FFF);
+			bat_widx  <= wb_spr[3:0];
 		end else begin
 			case (wb_spr)
 				10'd18:   dsisr <= wb_op_a;
 				10'd19:   dar   <= wb_op_a;
 				10'd27:   srr1  <= wb_op_a;
-				10'd272, 10'd273, 10'd274, 10'd275: sprg[wb_spr[1:0]] <= wb_op_a;
 				10'd955:  sia   <= wb_op_a;
 				10'd959:  sda   <= wb_op_a;
 				default: ;
