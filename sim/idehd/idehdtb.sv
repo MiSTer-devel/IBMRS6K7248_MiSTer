@@ -134,7 +134,7 @@ logic         msb_sel, msb_sel_atn, msb_sel_done, msb_sel_fail, msb_bsy, msb_req
 logic [2:0]   msb_sel_id, msb_phase;
 logic [7:0]   msb_tdata, msb_idata;
 logic [255:0] mc_rdata_full;
-logic         mm_req, v_req;
+logic         mdma_req, v_req;
 logic signed [15:0] mcd_l, mcd_r;
 
 assign mc_rdata = mc_rdata_full[31:0];
@@ -148,11 +148,13 @@ IBMRS6K7248_machine #(
 	.STO_UNIT(4)
 ) mach (
 	.clk(clk), .reset(rst),
-	.simm_cfg(9'o003), .rom_at(5'd31), .rom_512k(1'b1), .planar_id(8'hF1),
+	.simm_cfg(9'o003), .rom_512k(1'b1), .planar_id(8'hF1),
+	.bank_en_o(), .bank_start_o(), .bank_end_o(), .bk_dram_o(), .bk_big_o(), .bk_huge_o(), .bk_base_o(),
+	.fb_we(1'b0), .fb_wdata(32'd0),
 	.c_req(mc_req), .c_we(mc_we), .c_line(1'b0), .c_addr(mc_addr), .c_be(mc_be),
 	.c_wdata({224'd0, mc_wdata}), .c_ack(mc_ack), .c_rdata(mc_rdata_full),
-	.m_req(mm_req), .m_we(), .m_line(), .m_addr(), .m_be(), .m_wdata(), .m_ack(mm_req), .m_rdata(256'd0),
-	.snoop_req(), .snoop_we(), .snoop_addr(), .snoop_ack(1'b1),
+	.dma_req(mdma_req), .dma_we(), .dma_le(), .dma_addr(), .dma_be(), .dma_wdata(),
+	.dma_ack(mdma_req), .dma_rdata(64'd0), .dma_err(1'b0),
 	.sb_sel(msb_sel), .sb_sel_id(msb_sel_id), .sb_sel_atn(msb_sel_atn),
 	.sb_sel_done(msb_sel_done), .sb_sel_fail(msb_sel_fail),
 	.sb_bsy(msb_bsy), .sb_req(msb_req), .sb_phase(msb_phase), .sb_tdata(msb_tdata),
