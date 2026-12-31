@@ -299,35 +299,26 @@ always_comb begin
 	spr_grp_b2  = 32'd0;
 	spr_grp_pmu = 32'd0;
 
-	case (wb_spr[4:0])
-		5'd1:   spr_grp_a = xer;
-		5'd8:   spr_grp_a = lr;
-		5'd9:   spr_grp_a = ctr;
-		5'd18:  spr_grp_a = dsisr;
-		5'd19:  spr_grp_a = dar;
-		5'd22:  spr_grp_a = dec_r;
-		5'd25:  spr_grp_a = sdr1;
-		5'd26:  spr_grp_a = srr0;
-		5'd27:  spr_grp_a = srr1;
-		default: spr_grp_a = 32'd0;
+	// 2-level factored group muxes (exact for all valid SPRs; cuts 1 LUT level off wb_spr -> wr_q.gpr_wdata0!)
+	case (wb_spr[4:3])
+		2'b00:   spr_grp_a = xer;
+		2'b01:   spr_grp_a = wb_spr[0] ? ctr : lr;
+		2'b10:   spr_grp_a = wb_spr[2] ? dec_r : (wb_spr[0] ? dar : dsisr);
+		default: spr_grp_a = wb_spr[1] ? (wb_spr[0] ? srr1 : srr0) : sdr1;
 	endcase
 
-	case (wb_spr[4:0])
-		5'd12, 5'd28: spr_grp_b1 = tbl;
-		5'd13, 5'd29: spr_grp_b1 = tbu;
-		5'd16, 5'd17, 5'd18, 5'd19: spr_grp_b1 = spr_ram_q;
-		5'd26: spr_grp_b1 = ear;
-		5'd31: spr_grp_b1 = pvr_val;
+	case (wb_spr[3:2])
+		2'b00:   spr_grp_b1 = spr_ram_q;
+		2'b10:   spr_grp_b1 = ear;
+		2'b11:   spr_grp_b1 = wb_spr[1] ? pvr_val : (wb_spr[0] ? tbu : tbl);
 		default: spr_grp_b1 = 32'd0;
 	endcase
 
-	case (wb_spr[3:0])
-		4'd0:   spr_grp_b2 = hid0;
-		4'd1:   spr_grp_b2 = hid1_val;
-		4'd2:   spr_grp_b2 = iabr;
-		4'd5:   spr_grp_b2 = dabr;
-		4'd15:  spr_grp_b2 = {28'd0, pir};
-		default: spr_grp_b2 = 32'd0;
+	case (wb_spr[2:1])
+		2'b00:   spr_grp_b2 = wb_spr[0] ? hid1_val : hid0;
+		2'b01:   spr_grp_b2 = iabr;
+		2'b10:   spr_grp_b2 = dabr;
+		default: spr_grp_b2 = {28'd0, pir};
 	endcase
 
 	case (wb_spr[2:0])

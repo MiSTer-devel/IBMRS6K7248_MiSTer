@@ -125,6 +125,7 @@ localparam int MSR_FE0 = 11;
 localparam int MSR_SE  = 10;
 localparam int MSR_BE  = 9;
 localparam int MSR_FE1 = 8;
+localparam int MSR_IP  = 6;
 localparam int MSR_IR  = 5;
 localparam int MSR_DR  = 4;
 localparam int MSR_LE  = 0;
@@ -800,6 +801,14 @@ wire wb_br_redir     = wb_commit_fast & wb_q.last & wb_q.pc_miss;
 wire wb_redir_fast   = ~wb_spr_checkstop & ~wb_chkstop_w & (wb_mchk_exc_w | (wb_v_live_fast & (wb_any_abort_w | wb_post_exc_w | wb_refetch_or_br_q)));
 wire sb_commit_fast  = wb_v_ok_w & ~wb_any_abort_w & wb_store_alloc_q;
 wire wb_redir_now    = wb_spr_redir_valid | (wb_spr_commit_ok & wb_q.last & wb_q.pc_miss);
+// Fast 3-level redirect target (uses pure-FF wb_exc_fast/wb_q.is_rfi; severs wb_sys_op_q -> redir_pc_q[31:13]!)
+wire        wb_trace_mtmsr_w = wb_v_ok_w & ~wb_any_abort_w & wb_trace_cond_w & wb_q.is_mtmsr;
+wire        wb_exc_ip_w      = wb_trace_mtmsr_w ? wb_q.aux32[MSR_IP] : wb_msr[MSR_IP];
+wire [31:0] wb_redir_pc_fast = {
+	wb_exc_fast ? {12{wb_exc_ip_w}} : (wb_q.is_rfi ? wb_srr0[31:20] : wb_q.next_pc[31:20]),
+	wb_exc_fast ? 7'd0              : (wb_q.is_rfi ? wb_srr0[19:13] : wb_q.next_pc[19:13]),
+	wb_exc_fast ? wb_spr_exc_vector : (wb_q.is_rfi ? {wb_srr0[12:2], 2'b00} : wb_q.next_pc[12:0])
+};
 
 // =========================================================================
 // 2-Master L1 -> L2 Memory Arbiter (Priority 1: L1D, Priority 2: L1I)
@@ -2149,7 +2158,7 @@ wire d2_next_sp_dual_w = d2_q.is_mem & ~dc_d2_exc_valid & d2_q.rd_we & ~d2_q.rd_
 // Every register below is strictly qualified by a reset valid FF.
 // =========================================================================
 always_ff @(posedge clk) begin
-	redir_pc_q        <= wb_spr_redir_pc;
+	redir_pc_q        <= wb_redir_pc_fast;
 	trace_last_q      <= wb_q.last;
 	trace_pc_q        <= wb_q.pc;
 	trace_insn_q      <= wb_q.insn;
@@ -2816,6 +2825,9 @@ always_ff @(posedge clk) begin
 		if (wb_redir_fast != wb_redir_now)
 			$fatal(1, "ppc604_core: wb_redir_fast (%b) != wb_redir_now (%b) pc=%08x insn=%08x",
 			       wb_redir_fast, wb_redir_now, wb_q.pc, wb_q.insn);
+		if ((wb_redir_fast | (wb_commit_fast & wb_q.last)) & (wb_redir_pc_fast != wb_spr_redir_pc))
+			$fatal(1, "ppc604_core: wb_redir_pc_fast (%08x) != wb_spr_redir_pc (%08x) pc=%08x insn=%08x",
+			       wb_redir_pc_fast, wb_spr_redir_pc, wb_q.pc, wb_q.insn);
 		if (sb_commit_fast != wb_spr_sb_commit)
 			$fatal(1, "ppc604_core: sb_commit_fast (%b) != wb_spr_sb_commit (%b) pc=%08x insn=%08x",
 			       sb_commit_fast, wb_spr_sb_commit, wb_q.pc, wb_q.insn);
