@@ -52,7 +52,7 @@ set_global_assignment -name ALM_REGISTER_PACKING_EFFORT HIGH
 set_global_assignment -name DSP_BLOCK_BALANCING "DSP BLOCKS"
 set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 2.5
 set_global_assignment -name ROUTER_TIMING_OPTIMIZATION_LEVEL MAXIMUM
-set_global_assignment -name SEED 2
+set_global_assignment -name SEED 6
 
 # Per-hierarchy speed & packing isolation for 148.5 MHz pll_hdmi (ascal/osd) and s3video
 # (keep AUTO_RESOURCE_SHARING/MUX_RESTRUCTURE default on ppc604_core/l2cache to hold ~90% ALMs)
