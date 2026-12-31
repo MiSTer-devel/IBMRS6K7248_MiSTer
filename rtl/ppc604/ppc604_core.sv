@@ -1830,8 +1830,9 @@ wire [31:0] wb_pc_eff = flush_pipe_q ? redir_pc_q :
                         d1_v         ? d1_q.pc :
                         ex_v         ? ex_q.pc : last_next_pc_eff;
 
-// Reconstruct pc+4, LR value, ISI cause bits, and folded trace word once in WB!
+// Reconstruct pc+4, cf BR_IMM target, LR value, ISI cause bits, and folded trace word once in WB!
 wire [31:0] wb_pc4         = {wb_q.pc[31:2] + 30'd1, 2'b00};
+wire [29:0] wb_cf_tgt_w    = wb_pc4[31:2] + {{16{wb_q.cf_bd14[13]}}, wb_q.cf_bd14};
 wire [31:0] wb_lr_val_eff  = wb_q.br_lk ? wb_pc4 : wb_q.aux32;
 wire [31:0] wb_isi_info_w  = {1'b0, wb_q.isi_bits[2], 1'b0, wb_q.isi_bits[1], wb_q.isi_bits[0], 27'd0};
 wire [31:0] wb_fold_bd     = wb_q.next_pc - wb_pc4;
@@ -2553,7 +2554,7 @@ always_ff @(posedge clk) begin
 		br_upd_q.epoch_step <= wb_commit_fast & ((wb_q.last & wb_q.is_xlate) | wb_q.is_icbi);
 		br_upd_q.is_rfi     <= wb_q.is_rfi;
 		br_upd_q.is_mtmsr   <= wb_q.is_mtmsr;
-		br_upd_q.is_xlate   <= wb_q.is_xlate;
+		br_upd_q.is_xlate   <= wb_q.is_xlate | wb_q.is_icbi;
 		br_upd_q.is_sc      <= wb_q.is_sc;
 		br_upd_q.pc         <= wb_q.pc;
 		br_upd_q.insn       <= wb_q.insn;
@@ -2564,7 +2565,7 @@ always_ff @(posedge clk) begin
 		br_upd_q.bo         <= wb_br_bo_w;
 		br_upd_q.bi         <= wb_q.insn[20:16];
 		br_upd_q.br_taken   <= wb_q.br_taken;
-		br_upd_q.br_target  <= wb_q.rd_val[31:0];
+		br_upd_q.br_target  <= wb_q.cf ? {wb_cf_tgt_w, 2'b00} : wb_q.rd_val[31:0];
 		br_upd_q.next_pc    <= wb_q.next_pc;
 		br_upd_q.pc_miss    <= wb_q.pc_miss;
 		br_upd_q.btb_hit    <= wb_q.btb_hit;
@@ -2821,6 +2822,7 @@ logic [3:0]  sim_d1_mul_cr_q;
 logic [32:0] sim_wr_all_gmask_q;
 logic [31:0] sim_wr_all_fmask_q;
 logic [31:0] sim_ex_fold_insn_q, sim_d1_fold_insn_q, sim_d1b_fold_insn_q, sim_d2_fold_insn_q, sim_wb_fold_insn_q;
+logic [29:0] sim_ex_cf_tgt_q, sim_d1_cf_tgt_q, sim_d1b_cf_tgt_q, sim_d2_cf_tgt_q, sim_wb_cf_tgt_q;
 logic [31:0] sim_ex_dec_imm_q;
 logic [31:0] sim_is_pc4_w, sim_is_cf_bd_w, sim_is_fold_bd_w, sim_is_fold_insn_w;
 assign sim_is_pc4_w       = is_pkt.pc + 32'd4;
@@ -2836,16 +2838,27 @@ assign sim_is_fold_insn_w = is_cf_eff
 always_ff @(posedge clk) begin
 	if (is_ex_ready) begin
 		sim_ex_fold_insn_q <= sim_is_fold_insn_w;
+		sim_ex_cf_tgt_q    <= is_pkt.cf_tgt;
 		sim_ex_dec_imm_q   <= is_dec.imm;
 	end
 	if (d1_fast_free) begin
 		sim_d1_alu_cr_q    <= alu_cr_out;
 		sim_d1_mul_cr_q    <= mul_cr0;
 		sim_d1_fold_insn_q <= sim_ex_fold_insn_q;
+		sim_d1_cf_tgt_q    <= sim_ex_cf_tgt_q;
 	end
-	if (d1b_slot_ready) sim_d1b_fold_insn_q <= sim_d1_fold_insn_q;
-	if (d2_slot_ready)  sim_d2_fold_insn_q  <= sim_d1b_fold_insn_q;
-	if (~wb_lfs_pend_q) sim_wb_fold_insn_q  <= sim_d2_fold_insn_q;
+	if (d1b_slot_ready) begin
+		sim_d1b_fold_insn_q <= sim_d1_fold_insn_q;
+		sim_d1b_cf_tgt_q    <= sim_d1_cf_tgt_q;
+	end
+	if (d2_slot_ready) begin
+		sim_d2_fold_insn_q  <= sim_d1b_fold_insn_q;
+		sim_d2_cf_tgt_q     <= sim_d1b_cf_tgt_q;
+	end
+	if (~wb_lfs_pend_q) begin
+		sim_wb_fold_insn_q  <= sim_d2_fold_insn_q;
+		sim_wb_cf_tgt_q     <= sim_d2_cf_tgt_q;
+	end
 
 	if (reset) begin
 		sim_wr_all_gmask_q <= 33'd0;
@@ -2891,6 +2904,8 @@ always_ff @(posedge clk) begin
 			$fatal(1, "ppc604_core: aux32 collision pc=%08x insn=%08x", ex_q.pc, ex_q.insn);
 		if (wb_v & (wb_fold_insn_w != sim_wb_fold_insn_q))
 			$fatal(1, "ppc604_core: wb_fold_insn_w %08x != expected %08x pc=%08x", wb_fold_insn_w, sim_wb_fold_insn_q, wb_q.pc);
+		if (wb_v & wb_q.cf & (wb_q.br_kind == 2'(BR_IMM)) & (wb_cf_tgt_w != sim_wb_cf_tgt_q))
+			$fatal(1, "ppc604_core: wb_cf_tgt_w %08x != expected %08x pc=%08x", {wb_cf_tgt_w, 2'b00}, {sim_wb_cf_tgt_q, 2'b00}, wb_q.pc);
 		if (d1_v & d1_use_alu_cr_q & (d1_alu_cr_calc != sim_d1_alu_cr_q))
 			$fatal(1, "ppc604_core: d1_alu_cr_calc (%h) != alu_cr_out (%h) pc=%08x insn=%08x",
 			       d1_alu_cr_calc, sim_d1_alu_cr_q, d1_q.pc, d1_q.insn);
