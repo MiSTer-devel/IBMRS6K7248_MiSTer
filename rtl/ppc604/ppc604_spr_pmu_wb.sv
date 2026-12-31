@@ -208,6 +208,8 @@ localparam int MSR_PM  = 2;
 // Architectural registers
 logic        mode_604e_q;
 logic [31:0] msr, cr, xer, lr, ctr, fpscr;
+// Local internal-only MSR shadows for abort/commit (severs msr_o cross-chip fanout from tbu/sda!)
+(* preserve, dont_merge *) logic msr_int_ee_q, msr_int_pr_q, msr_int_fpen_q;
 logic [31:0] srr0, srr1, dar, dsisr, sdr1;
 // Single reset-free 64x32 sync-read SDP M10K for SR[0..15] (0..15), BAT[0..15] (16..31), SPRG[0..3] (32..35).
 // All writes to SR/BAT/SPRG are serializing in ppc604_core (zero same-edge RDW hazard).
@@ -494,19 +496,19 @@ logic pmu_irq_pend_q;
 assign pmu_irq_pending = pmu_irq_pend_q;
 
 // ---- Precise WB exception priority ----
-wire fp_trap_on = msr[MSR_FE0] | msr[MSR_FE1];
+wire fp_trap_on = msr_int_fpen_q;
 
 wire x_sreset   = sreset_q;
 wire x_mchk     = mchk_q & msr[MSR_ME];
 wire x_chkstop  = mchk_q & ~msr[MSR_ME];
 
-wire x_irq_ext  = wb_valid & wb_first & msr[MSR_EE] & ext_irq_q;
-wire x_irq_pmu  = wb_valid & wb_first & msr[MSR_EE] & ~ext_irq_q & pmu_irq_pend_q;
-wire x_irq_dec  = wb_valid & wb_first & msr[MSR_EE] & ~ext_irq_q & ~pmu_irq_pend_q & dec_pending;
+wire x_irq_ext  = wb_valid & wb_first & msr_int_ee_q & ext_irq_q;
+wire x_irq_pmu  = wb_valid & wb_first & msr_int_ee_q & ~ext_irq_q & pmu_irq_pend_q;
+wire x_irq_dec  = wb_valid & wb_first & msr_int_ee_q & ~ext_irq_q & ~pmu_irq_pend_q & dec_pending;
 wire x_iabr     = wb_valid & wb_iabr_hit;
 wire x_isi      = wb_valid & wb_isi;
 wire x_fpe_pend = wb_valid & wb_first & fpscr[30] & fp_trap_on;
-wire x_priv     = wb_valid & wb_priv & msr[MSR_PR] & ~spr_illegal;
+wire x_priv     = wb_valid & wb_priv & msr_int_pr_q & ~spr_illegal;
 wire x_ill      = wb_valid & (wb_ill | spr_illegal);
 wire x_fpu      = wb_valid & wb_fp_unavail;
 wire x_sc       = wb_valid & sys_is_sc;
@@ -516,7 +518,7 @@ wire x_dsi      = wb_valid & wb_dsi;
 
 // mchk_q always aborts (either 0x0200 or checkstop), removing MSR[ME] from abort cone
 wire x_abort_no_spr = x_sreset | mchk_q | x_irq_ext | x_irq_pmu | x_irq_dec |
-                      x_iabr | x_isi | x_fpe_pend | (wb_valid & wb_priv & msr[MSR_PR]) |
+                      x_iabr | x_isi | x_fpe_pend | (wb_valid & wb_priv & msr_int_pr_q) |
                       (wb_valid & wb_ill) | x_fpu | x_sc | x_trap | x_align | x_dsi;
 
 wire x_abort_any = x_abort_no_spr | (wb_valid & spr_illegal);
@@ -797,8 +799,11 @@ always_ff @(posedge clk) begin
 		xer   <= xer_next;
 		lr    <= lr_next;
 		ctr   <= ctr_next;
-		fpscr <= fpscr_next;
-		msr   <= msr_next;
+		fpscr          <= fpscr_next;
+		msr            <= msr_next;
+		msr_int_ee_q   <= msr_next[MSR_EE];
+		msr_int_pr_q   <= msr_next[MSR_PR];
+		msr_int_fpen_q <= msr_next[MSR_FE0] | msr_next[MSR_FE1];
 
 		if (sys_is_mtsr)  sr_we       <= 1'b1;
 		if (sys_is_tlbie) tlbie_pulse <= 1'b1;
@@ -839,8 +844,11 @@ always_ff @(posedge clk) begin
 
 	// Exception entry (overrides normal MSR write, including x_fpen and x_trace)
 	if (any_exc) begin
-		srr0 <= exc_srr0_val & 32'hFFFFFFFC;
-		msr  <= exc_is_mchk ? msr_mchk : msr_exc;
+		srr0           <= exc_srr0_val & 32'hFFFFFFFC;
+		msr            <= exc_is_mchk ? msr_mchk : msr_exc;
+		msr_int_ee_q   <= 1'b0;
+		msr_int_pr_q   <= 1'b0;
+		msr_int_fpen_q <= 1'b0;
 	end
 
 	if (exc_clr_dec) dec_pending <= 1'b0;
@@ -882,6 +890,9 @@ always_ff @(posedge clk) begin
 		ctr            <= 32'd0;
 		fpscr          <= 32'd0;
 		msr            <= 32'h00000040; // IP = 1 (vectors at 0xFFF0_0nnn)
+		msr_int_ee_q   <= 1'b0;
+		msr_int_pr_q   <= 1'b0;
+		msr_int_fpen_q <= 1'b0;
 		srr0           <= reset_pc & 32'hFFFFFFFC;
 		sdr1           <= 32'd0;
 		dec_r          <= 32'hFFFFFFFF;
