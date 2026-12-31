@@ -54,11 +54,8 @@ set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 2.5
 set_global_assignment -name ROUTER_TIMING_OPTIMIZATION_LEVEL MAXIMUM
 set_global_assignment -name SEED 2
 
-# Per-hierarchy speed & packing isolation for 109.1 MHz clk_cpu, 100 MHz clk_mem, and 148.5 MHz pll_hdmi
-set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "emu:emu|IBMRS6K7248_system:system|ppc604_core:gen_ppc604_v2.cpu"
-set_instance_assignment -name MUX_RESTRUCTURE OFF -to "emu:emu|IBMRS6K7248_system:system|ppc604_core:gen_ppc604_v2.cpu"
-set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "emu:emu|IBMRS6K7248_system:system|IBMRS6K7248_l2cache:l2cache"
-set_instance_assignment -name MUX_RESTRUCTURE OFF -to "emu:emu|IBMRS6K7248_system:system|IBMRS6K7248_l2cache:l2cache"
+# Per-hierarchy speed & packing isolation for 148.5 MHz pll_hdmi (ascal/osd) and s3video
+# (keep AUTO_RESOURCE_SHARING/MUX_RESTRUCTURE default on ppc604_core/l2cache to hold ~90% ALMs)
 set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "emu:emu|IBMRS6K7248_system:system|IBMRS6K7248_s3video:s3video"
 set_instance_assignment -name MUX_RESTRUCTURE OFF -to "emu:emu|IBMRS6K7248_system:system|IBMRS6K7248_s3video:s3video"
 set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "SPARSE AUTO" -to "emu:emu|IBMRS6K7248_system:system|IBMRS6K7248_s3video:s3video"
