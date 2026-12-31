@@ -907,6 +907,7 @@ module ppc604_if_vipt
 					if2_valid <= 1'b0;
 				end else if (if2_stall) begin
 					s1_valid       <= 1'b0;
+					s1_wlsb_way_q  <= {4{if2_pc[2] ^ if2_le}};
 					miss_kill      <= 1'b0;
 					fill_snoop_hit <= 1'b0;
 					itlb_wait_cnt  <= 2'd0;
@@ -958,6 +959,7 @@ module ppc604_if_vipt
 			end
 
 			IC_ITLB_WAIT: begin
+				s1_wlsb_way_q <= {4{if2_pc[2] ^ if2_le}};
 				if (redir_valid) begin
 					if2_valid <= 1'b0;
 					ic_state  <= IC_PIPE;
@@ -1392,6 +1394,21 @@ module ppc604_if_vipt
 			if (ras_sync_q | (ras_top_q != ras_speculative[ras_stop]))
 				$fatal(1, "ppc604_if_vipt: ras_top_q stale (%08x vs %08x, sync=%0b)",
 				       {ras_top_q, 2'b00}, {ras_speculative[ras_stop], 2'b00}, ras_sync_q);
+		end
+		if (~reset) begin
+			if (fq_inflight > 3'd3)
+				$fatal(1, "ppc604_if_vipt: fq_inflight overflow (%0d)", fq_inflight);
+			if ((ic_state == IC_PIPE) & ~if2_stall & s1_valid & ~redir_valid &
+			    ~(if2_valid & (if2_pred_jump | if2_fast_isi))) begin
+				if (s1_wlsb_way_q != {4{s1_pc_w[2] ^ s1_le}})
+					$fatal(1, "ppc604_if_vipt: s1_wlsb_way_q mismatch in IC_PIPE (%04b vs %01b)",
+					       s1_wlsb_way_q, s1_pc_w[2] ^ s1_le);
+			end
+			if (((ic_state == IC_ITLB_WAIT) & ~inv_busy) | (ic_state == IC_SYN_WAIT)) begin
+				if (s1_wlsb_way_q != {4{if2_pc[2] ^ if2_le}})
+					$fatal(1, "ppc604_if_vipt: s1_wlsb_way_q mismatch on replay (%04b vs %01b, state=%0d)",
+					       s1_wlsb_way_q, if2_pc[2] ^ if2_le, ic_state);
+			end
 		end
 	end
 	// synthesis translate_on
