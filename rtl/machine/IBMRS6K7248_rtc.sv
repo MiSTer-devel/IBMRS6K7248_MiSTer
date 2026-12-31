@@ -84,25 +84,32 @@ wire        h24  = reg_b[1];
 wire        run  = reg_a[6:4] == 3'b010 && !reg_b[7];
 
 function automatic logic [7:0] to_bcd(input logic [6:0] v);
-	to_bcd = {1'b0, 3'(32'(v) / 10), 4'(32'(v) % 10)};
+	logic [7:0] d;
+	d = 8'd0;
+	for (int k = 6; k >= 0; k--) begin
+		if (d[3:0] >= 4'd5) d[3:0] = d[3:0] + 4'd3;
+		if (d[7:4] >= 4'd5) d[7:4] = d[7:4] + 4'd3;
+		d = {d[6:0], v[k]};
+	end
+	to_bcd = d;
 endfunction
 function automatic logic [6:0] from_bcd(input logic [7:0] v);
 	from_bcd = 7'(32'(v[7:4]) * 10 + 32'(v[3:0]));
 endfunction
-// a value as register B shows it
-function automatic logic [7:0] show(input logic [6:0] v, input logic b);
-	show = b ? {1'b0, v} : to_bcd(v);
-endfunction
-function automatic logic [7:0] show_hour(input logic [4:0] h, input logic b, input logic t24);
-	logic [4:0] h12;
-	logic [7:0] v;
-	if (t24) show_hour = show({2'd0, h}, b);
-	else begin
-		h12 = (h == 5'd0) ? 5'd12 : (h > 5'd12) ? 5'(h - 5'd12) : h;
-		v   = show({2'd0, h12}, b);
-		show_hour = {h >= 5'd12, v[6:0]};
-	end
-endfunction
+wire [4:0] hour_12 = (hour == 5'd0) ? 5'd12 : (hour > 5'd12) ? 5'(hour - 5'd12) : hour;
+logic [6:0] show_v;
+always_comb begin
+	case (index[3:0])
+		4'h0:    show_v = {1'b0, sec};
+		4'h2:    show_v = {1'b0, min};
+		4'h4:    show_v = {2'd0, h24 ? hour : hour_12};
+		4'h7:    show_v = {2'd0, date};
+		4'h8:    show_v = {3'd0, month};
+		default: show_v = year;
+	endcase
+end
+wire [7:0] shown_val  = bin ? {1'b0, show_v} : to_bcd(show_v);
+wire [7:0] shown_hour = h24 ? shown_val : {hour >= 5'd12, shown_val[6:0]};
 function automatic logic [6:0] take(input logic [7:0] v, input logic b);
 	take = b ? v[6:0] : from_bcd(v);
 endfunction
@@ -204,16 +211,12 @@ always_ff @(posedge clk) begin
 				end
 				else begin
 					case (index)
-						7'h00: rdata <= show({1'b0, sec}, bin);
+						7'h00, 7'h02, 7'h07, 7'h08, 7'h09: rdata <= shown_val;
 						7'h01: rdata <= sec_a_raw;
-						7'h02: rdata <= show({1'b0, min}, bin);
 						7'h03: rdata <= min_a_raw;
-						7'h04: rdata <= show_hour(hour, bin, h24);
+						7'h04: rdata <= shown_hour;
 						7'h05: rdata <= hour_a_raw;
 						7'h06: rdata <= {5'd0, dow};
-						7'h07: rdata <= show({2'd0, date}, bin);
-						7'h08: rdata <= show({3'd0, month}, bin);
-						7'h09: rdata <= show(year, bin);
 						7'h0A: rdata <= {uip, reg_a};
 						7'h0B: rdata <= reg_b;
 						7'h0C: begin
