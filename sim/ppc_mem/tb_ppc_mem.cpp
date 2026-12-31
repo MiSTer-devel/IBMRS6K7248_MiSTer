@@ -736,7 +736,7 @@ int main(int argc, char** argv) {
           "Speculative flush rollback failed! Expected 0xAA22BBCC, got 0x%llx",
           (unsigned long long)r_after_flush.rdata);
 
-    std::printf("[ppc_mem] Test 6 PASSED (4-entry x 64-bit Coalescing Store Buffer CAM forwarding & speculative rollback)\n");
+    std::printf("[ppc_mem] Test 6 PASSED (2-entry x 64-bit Coalescing Store Buffer CAM forwarding & speculative rollback)\n");
 
     // =========================================================================
     // Test 7 & 8: MSR[LE] XOR 7/6/4/0 Munging, Unmunged/Munged DAR on 0x0600 vs 0x0300,
@@ -1675,46 +1675,45 @@ int main(int argc, char** argv) {
         for (int k = 0; k < 4; k++)
             CHECK(h.load32(p5[k]).rdata == (0xD0000000u | (uint32_t(k) << 16)), "14d-3 warm %d failed", k);
 
-        // Pin 3 ways with uncommitted stores, trigger dcbt prefetch to p5[4], let prefetch finish, then commit!
-        for (int k = 0; k < 3; k++)
+        // Pin 2 ways with uncommitted stores, trigger dcbt prefetch to p5[4], let prefetch finish, then commit!
+        for (int k = 0; k < 2; k++)
             h.store32(p5[k] + 4, 0xE1000000u + uint32_t(k), 4, /*auto_commit=*/false);
         {
             MemReq pf;
             pf.ea  = p5[4];
             pf.cop = COP_DCBT;
             h.exec_mem(pf, false);
-            for (int c = 0; c < 20; c++) h.tick(); // allow S_PF_LOOK -> S_PF_RES -> S_FILL_WR while sb[0..2] uncommitted!
+            for (int c = 0; c < 20; c++) h.tick(); // allow S_PF_LOOK -> S_PF_RES -> S_FILL_WR while sb[0..1] uncommitted!
         }
-        for (int k = 0; k < 3; k++) {
+        for (int k = 0; k < 2; k++) {
             h.dut->wb_store_commit = 1; h.tick(); h.dut->wb_store_commit = 0;
         }
         h.wait_sb_empty();
         for (int k = 0; k < 5; k++) {
             uint32_t exp0 = 0xD0000000u | (uint32_t(k) << 16) | 0u;
-            uint32_t exp1 = (k < 3) ? (0xE1000000u + uint32_t(k)) : (0xD0000000u | (uint32_t(k) << 16) | 1u);
+            uint32_t exp1 = (k < 2) ? (0xE1000000u + uint32_t(k)) : (0xD0000000u | (uint32_t(k) << 16) | 1u);
             CHECK(h.load32(p5[k] + 0).rdata == exp0 && h.load32(p5[k] + 4).rdata == exp1,
                   "14d-3 dcbt prefetch victim corrupted pinned SB way %d!", k);
         }
 
-        // Now pin ALL 4 ways with 4 uncommitted stores by pipelining load(p5[4]) into EX->D1 on the exact cycle
-        // the 4th store retires from D2 into sb[3] (so d2_way_pinned == 4'b1111 when p5[4] misses in D2!),
-        // then commit all 4 stores and verify all 5 lines are 100% intact!
+        // Now fill the 2-entry SB with 2 uncommitted stores by pipelining load(p5[4]) into EX->D1 on the exact cycle
+        // the 2nd store retires from D2 into sb[1] (so req_way_pinned pins both SB ways when p5[4] misses in D2!),
+        // then commit both stores and verify all 5 lines are 100% intact!
         for (int k = 0; k < 4; k++)
             CHECK(h.load32(p5[k]).rdata == (0xD0000000u | (uint32_t(k) << 16)), "14d-3 rewarm %d failed", k);
-        for (int k = 0; k < 3; k++)
-            h.store32(p5[k] + 8, 0xF2000000u + uint32_t(k), 4, /*auto_commit=*/false);
+        h.store32(p5[0] + 8, 0xF2000000u, 4, /*auto_commit=*/false);
 
-        // Launch 4th store (p5[3]) into EX -> D1 (sb_count == 3 -> ex_ready == 1)
+        // Launch 2nd store (p5[1]) into EX -> D1 (sb_count == 1 -> ex_ready == 1)
         h.dut->ex_valid = 1; h.dut->ex_we = 1; h.dut->ex_rd = 0; h.dut->ex_cop = COP_WORD;
-        h.dut->ex_size  = 4; h.dut->ex_ea = p5[3] + 8; h.dut->ex_wdata = 0xF2000003u;
+        h.dut->ex_size  = 4; h.dut->ex_ea = p5[1] + 8; h.dut->ex_wdata = 0xF2000001u;
         while (true) { h.dut->eval(); if (h.dut->ex_ready) break; h.tick(); }
-        h.tick(); // p5[3] enters D1
+        h.tick(); // p5[1] enters D1
 
-        // Immediately pipeline load(p5[4]) at EX while p5[3] steps D1 -> D2 -> sb[3]
+        // Immediately pipeline load(p5[4]) at EX while p5[1] steps D1 -> D2 -> sb[1]
         h.dut->ex_valid = 1; h.dut->ex_we = 0; h.dut->ex_rd = 1; h.dut->ex_cop = COP_WORD;
         h.dut->ex_size  = 4; h.dut->ex_ea = p5[4];
         while (true) { h.dut->eval(); if (h.dut->ex_ready) break; h.tick(); }
-        h.tick(); // p5[4] enters D1 while p5[3] retires into sb[3] (all 4 ways now pinned!)
+        h.tick(); // p5[4] enters D1 while p5[1] retires into sb[1] (both SB slots full & ways pinned!)
         h.dut->ex_valid = 0;
         {
             int guard = 0;
@@ -1732,14 +1731,14 @@ int main(int argc, char** argv) {
             CHECK(r4 == (0xD0000000u | (4u << 16)), "14d-3 5th line load wrong rdata: 0x%llx",
                   (unsigned long long)r4);
         }
-        for (int k = 0; k < 4; k++) {
+        for (int k = 0; k < 2; k++) {
             h.dut->wb_store_commit = 1; h.tick(); h.dut->wb_store_commit = 0;
         }
         h.wait_sb_empty();
         for (int k = 0; k < 5; k++) {
-            uint32_t exp2 = (k < 4) ? (0xF2000000u + uint32_t(k)) : (0xD0000000u | (4u << 16) | 2u);
+            uint32_t exp2 = (k < 2) ? (0xF2000000u + uint32_t(k)) : (0xD0000000u | (uint32_t(k) << 16) | 2u);
             CHECK(h.load32(p5[k] + 8).rdata == exp2,
-                  "14d-3 4-pinned eviction corrupted line %d: got=0x%llx exp=0x%08x",
+                  "14d-3 2-pinned eviction corrupted line %d: got=0x%llx exp=0x%08x",
                   k, (unsigned long long)h.load32(p5[k] + 8).rdata, exp2);
         }
 
