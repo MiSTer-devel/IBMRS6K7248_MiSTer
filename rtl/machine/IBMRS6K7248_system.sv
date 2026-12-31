@@ -38,7 +38,7 @@ module IBMRS6K7248_system
 	input  logic         reset_bus,       // active-high planar reset (in clk_bus)
 	input  logic         pll_pause_req,   // live PLL C1 reconfig pause request (async)
 	output logic         pll_pause_ack,   // CPU & L2 quiescent acknowledge (in clk)
-	input  logic [3:0]   hid1_pll_cfg = 4'b0100, // live PLL ratio bits for 604e HID1[0:3] (async)
+	input  logic [3:0]   hid1_pll_cfg,    // live PLL ratio bits for 604e HID1[0:3] (async)
 	input  logic [31:0]  reset_pc,
 	input  logic [8:0]   simm_cfg,        // SIMM pairs up to 192 MB (in clk_bus)
 	input  logic         rom_512k,        // 512 KB ROM flag (in clk_bus)
