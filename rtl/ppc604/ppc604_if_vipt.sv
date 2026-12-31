@@ -172,6 +172,7 @@ module ppc604_if_vipt
 		logic                itt;
 		logic                fold;
 		logic                fold_ir;
+		logic                fold_le;
 		logic [3:0]          fold_ep;
 		logic                cf;
 		logic [4:0]          cf_bo;
@@ -210,12 +211,14 @@ module ppc604_if_vipt
 	function automatic logic fold_ok(
 		input logic       m_fold,
 		input logic       m_fold_ir,
+		input logic       m_fold_le,
 		input logic [3:0] m_fold_ep,
 		input logic [3:0] ep,
 		input logic       ir,
+		input logic       le,
 		input logic       iabr_be
 	);
-		fold_ok = ~m_fold | (~iabr_be & (m_fold_ep == ep) & (m_fold_ir == ir));
+		fold_ok = ~m_fold | (~iabr_be & (m_fold_ep == ep) & (m_fold_ir == ir) & (m_fold_le == le));
 	endfunction
 
 	function automatic logic btb_hit_of(
@@ -223,13 +226,15 @@ module ppc604_if_vipt
 		input logic [BTB_TAGW-1:0] m_tag,
 		input logic                m_fold,
 		input logic                m_fold_ir,
+		input logic                m_fold_le,
 		input logic [3:0]          m_fold_ep,
 		input logic [BTB_TAGW-1:0] t,
 		input logic [3:0]          ep,
 		input logic                ir,
+		input logic                le,
 		input logic                iabr_be
 	);
-		btb_hit_of = m_valid & (m_tag == t) & fold_ok(m_fold, m_fold_ir, m_fold_ep, ep, ir, iabr_be);
+		btb_hit_of = m_valid & (m_tag == t) & fold_ok(m_fold, m_fold_ir, m_fold_le, m_fold_ep, ep, ir, le, iabr_be);
 	endfunction
 
 	function automatic logic [11:0] itt_fold(input logic [9:0] h_lo, input logic [11:0] t_mid);
@@ -410,12 +415,17 @@ module ppc604_if_vipt
 		logic        cfok_class;
 		logic        cr_wr;
 		logic [2:0]  cr_fld;
+		logic        ir;
+		logic        le;
 	} btb_upd_slim_t;
 
 	btb_upd_slim_t           upd_q;
 	logic                    upd_valid_q;
+	logic                    msr_le_prev_q;
 	logic [3:0]              fold_epoch;
 	logic                    fold_prev_ok;
+	logic                    fold_prev_ir;
+	logic                    fold_prev_le;
 	logic                    fold_prev_cfok;
 	logic                    fold_prev_crw;
 	logic [2:0]              fold_prev_crf;
@@ -725,8 +735,9 @@ module ppc604_if_vipt
 	                                (ic_state == IC_SYN_WAIT));
 	(* keep = 1 *) wire s2_ce_bp = ((ic_state == IC_PIPE) & ~if2_stall);
 
-	wire        s1_ep_inc  = br_upd.valid & ~br_upd.fault_kill & br_upd.epoch_step;
-	wire [19:0] s1_cmp_rpn = (ic_state == IC_SYN_WAIT) ? miss_rpn : itlb_in.rpn;
+	wire        le_mode_flip = ~reset & (msr_le != msr_le_prev_q);
+	wire        s1_ep_inc    = (br_upd.valid & ~br_upd.fault_kill & br_upd.epoch_step) | le_mode_flip;
+	wire [19:0] s1_cmp_rpn   = (ic_state == IC_SYN_WAIT) ? miss_rpn : itlb_in.rpn;
 
 	always_ff @(posedge clk) begin
 		if (reset | redir_valid) begin
@@ -809,14 +820,18 @@ module ppc604_if_vipt
 			s2_btb_teq0[1] <= (btb_meta_ram0.tag[8:4]   == s1_pc_w[20:16]);
 			s2_btb_teq0[2] <= (btb_meta_ram0.tag[13:9]  == s1_pc_w[25:21]);
 			s2_btb_teq0[3] <= (btb_meta_ram0.tag[19:14] == s1_pc_w[31:26]);
-			s2_btb_ep_ok0  <= (btb_meta_ram0.fold_ep == fold_epoch) & (btb_meta_ram0.fold_ir == s1_ir);
+			s2_btb_ep_ok0  <= (btb_meta_ram0.fold_ep == fold_epoch) &
+			                  (btb_meta_ram0.fold_ir == s1_ir) &
+			                  (btb_meta_ram0.fold_le == s1_le);
 
 			s2_btb_teq1[0] <= btb_meta_ram1.valid & ~btb_clash1_q & s1_btb_ok &
 			                  (btb_meta_ram1.tag[3:0]   == s1_pc_w[15:12]);
 			s2_btb_teq1[1] <= (btb_meta_ram1.tag[8:4]   == s1_pc_w[20:16]);
 			s2_btb_teq1[2] <= (btb_meta_ram1.tag[13:9]  == s1_pc_w[25:21]);
 			s2_btb_teq1[3] <= (btb_meta_ram1.tag[19:14] == s1_pc_w[31:26]);
-			s2_btb_ep_ok1  <= (btb_meta_ram1.fold_ep == fold_epoch) & (btb_meta_ram1.fold_ir == s1_ir);
+			s2_btb_ep_ok1  <= (btb_meta_ram1.fold_ep == fold_epoch) &
+			                  (btb_meta_ram1.fold_ir == s1_ir) &
+			                  (btb_meta_ram1.fold_le == s1_le);
 			s2_ep_dirty    <= s1_ep_inc;
 
 			s2_itt_tgt     <= itt_tgt_ram;
@@ -1109,12 +1124,13 @@ module ppc604_if_vipt
 	end
 
 	// Branch Predictor Training & Fold-Epoch State
-	wire epoch_inc = br_upd.valid & ~br_upd.fault_kill & br_upd.epoch_step;
+	wire epoch_inc = s1_ep_inc;
 	wire fold_wrap = epoch_inc & (&fold_epoch);
 
 	// Registered training packet evaluates BTB update off EX critical path
+	wire fold_mode_ok  = fold_prev_ok & (fold_prev_ir == upd_q.ir) & (fold_prev_le == upd_q.le);
 	wire upd_is_b      = (upd_q.opcd == 6'd18) & (upd_q.low2 == 2'b00);
-	wire upd_fold_cand = upd_is_b & fold_prev_ok & (fold_prev_pc4_w == upd_q.pc_w) &
+	wire upd_fold_cand = upd_is_b & fold_mode_ok & (fold_prev_pc4_w == upd_q.pc_w) &
 	                     (upd_q.pc_w[11:2] != 10'd0) & ~iabr_be_q;
 	wire upd_fold_lrn  = upd_valid_q & upd_q.final_ok & ~upd_q.is_rfi & upd_fold_cand;
 
@@ -1122,7 +1138,7 @@ module ppc604_if_vipt
 	                      (upd_q.orig_br == BR_LR) | (upd_q.orig_br == BR_CTR)) &
 	                     ~upd_q.br_lk & upd_q.bo[2] & ~upd_q.was_cf & ~upd_q.was_fold;
 	wire upd_cf_dep    = ~upd_q.bo[4] & fold_prev_crw & (fold_prev_crf == upd_q.bi[4:2]);
-	wire upd_cf_cand   = upd_cf_br & ~upd_cf_dep & fold_prev_ok & fold_prev_cfok &
+	wire upd_cf_cand   = upd_cf_br & ~upd_cf_dep & fold_mode_ok & fold_prev_cfok &
 	                     (fold_prev_pc4_w == upd_q.pc_w) & (upd_q.pc_w[11:2] != 10'd0) & ~iabr_be_q;
 	wire upd_cf_lrn    = upd_valid_q & upd_q.final_ok & upd_cf_cand;
 
@@ -1180,7 +1196,8 @@ module ppc604_if_vipt
 			~upd_fold_lrn & (upd_q.br_kind == BR_CTR),
 			~upd_fold_lrn & btb_meta_itt,
 			upd_fold_lrn | upd_cf_cand | upd_q.was_cf,
-			msr_ir,
+			upd_q.ir,
+			upd_q.le,
 			fold_epoch,
 			upd_cf_cand | upd_q.was_cf,
 			upd_cf_cand ? upd_q.bo : upd_q.cf_bo,
@@ -1258,12 +1275,17 @@ module ppc604_if_vipt
 		upd_q.cfok_class <= br_upd.cfok_class;
 		upd_q.cr_wr      <= br_upd.cr_wr;
 		upd_q.cr_fld     <= br_upd.cr_fld;
-		upd_valid_q <= br_upd.valid & ~br_upd.fault_kill & ~reset;
+		upd_q.ir         <= msr_ir;
+		upd_q.le         <= msr_le;
+		upd_valid_q      <= br_upd.valid & ~br_upd.fault_kill & ~reset;
+		msr_le_prev_q    <= msr_le;
 
 		if (upd_valid_q) begin
 			fold_prev_ok    <= upd_q.final_ok & upd_q.first_uop & (upd_q.orig_br == BR_NONE) &
 			                   ~upd_q.was_fold & ~upd_q.was_cf &
 			                   ~(upd_q.is_rfi | upd_q.is_mtmsr | upd_q.is_xlate | upd_q.is_sc);
+			fold_prev_ir    <= upd_q.ir;
+			fold_prev_le    <= upd_q.le;
 			fold_prev_cfok  <= upd_q.cfok_class;
 			fold_prev_crw   <= upd_q.cr_wr;
 			fold_prev_crf   <= upd_q.cr_fld;
@@ -1296,6 +1318,7 @@ module ppc604_if_vipt
 			btb_we_q       <= 1'b0;
 			btb_clr_q      <= 1'b0;
 			upd_valid_q    <= 1'b0;
+			msr_le_prev_q  <= 1'b0;
 			fold_prev_ok   <= 1'b0;
 			fold_epoch     <= 4'd0;
 		end
