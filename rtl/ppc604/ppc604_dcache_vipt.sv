@@ -1,12 +1,13 @@
-// PowerPC 604 / 604e D1->D2 VIPT Write-Back Data Cache & 4-Entry Coalescing Store Buffer
+// PowerPC 604 / 604e D1A->D1B->D2 VIPT Write-Back Data Cache & 4-Entry Coalescing Store Buffer
 // - Switchable 16 KB (604, mode_604e=0) / 32 KB (604e, mode_604e=1) 4-way VIPT WB L1D
 // - 32-byte lines, 64-bit wide per way in 100% reset-free Cyclone V M10Ks (32 data + 4 tag + 1 PLRU)
 // - 4-KB virtual page synonym protection in 32 KB 604e mode + 2-set DMA/L2 snoops
-// - Hard D1->D2 pipeline register boundary directly after M10K readout + 20-bit RPN compare + DABR
-// - D2: 4:1 registered way mux, 4-entry x 64-bit Coalescing Store Buffer with per-byte CAM
-//   forwarding and speculative rollback on WB flush, MSR[LE] XOR 7/6/4/0 munging, exact
-//   unmunged/munged DAR on 0x0600 Alignment vs 0x0300 DSI, lwarx/stwcx. snoop-cleared granule,
-//   and dcbz, dcbf, dcbst, dcbi, icbi, dcbt, dcbtst (non-faulting L2->L1 background prefetch)
+// - D1A->D1B registers raw M10K tag/data/PLRU + MMU RPN/WIMG/fault outputs with zero combinational cone
+// - D1B->D2 performs 20-bit 4-way RPN compare, 1-hot way index, 4-slot SB PA/byte CAM & reservation match
+// - D2: 4:1 registered way mux + 4-entry x 64-bit Coalescing Store Buffer per-byte CAM forwarding and
+//   speculative rollback on WB flush, MSR[LE] XOR 7/6/4/0 munging, exact unmunged/munged DAR on
+//   0x0600 Alignment vs 0x0300 DSI, lwarx/stwcx. snoop-cleared granule, and dcbz, dcbf, dcbst, dcbi,
+//   icbi, dcbt, dcbtst (non-faulting L2->L1 background prefetch)
 
 `default_nettype none
 
@@ -255,10 +256,10 @@ module ppc604_dcache_vipt (
 		plru_ram_q <= plru_ram[tag_raddr];
 	end
 
-	wire [2:0] d1_plru_val = plru_coll_q ? plru_wdata_q : plru_ram_q;
+	wire [2:0] d1a_plru_val = plru_coll_q ? plru_wdata_q : plru_ram_q;
 
 	// =========================================================================
-	// Pipeline Registers (D1 and D2), Store Buffer, Reservation & FSM State
+	// Pipeline Registers (D1A, D1B, D2), Store Buffer, Reservation & FSM State
 	// =========================================================================
 	typedef struct packed {
 		logic [31:0] ea;
@@ -280,17 +281,51 @@ module ppc604_dcache_vipt (
 		logic [63:0] wdata;
 	} req_op_t;
 
-	// D1 stage registers
-	logic                  d1_valid_q;
-	logic                  d1_stale_q;       // Set if D1 waited behind a stalled D2 / M10K write and needs M10K re-read
-	req_op_t               d1_op_q;
-	logic                  d1_pass2_q;       // 1 when D1 is executing pass 2 of an unaligned BE op
-	logic [7:0]            d1_set_idx_q;
-	logic [2:0]            d1_orig_off_q;
-	logic                  d1_saved_v_q;
-	req_op_t               d1_saved_op_q;
+	// D1A stage registers (M10K + synchronous MMU readout stage; zero logic after MMU/M10K!)
+	logic                  d1a_valid_q;
+	logic                  d1a_stale_q;      // Set if D1A waited behind a stalled stage / M10K write and needs re-read
+	req_op_t               d1a_op_q;
+	logic                  d1a_pass2_q;      // 1 when D1A is executing pass 2 of an unaligned BE op
+	logic [7:0]            d1a_set_idx_q;
+	logic [2:0]            d1a_orig_off_q;
 
-	// D2 stage registers (Hard D1 -> D2 boundary!)
+	// 2-entry FIFO for younger D1B/D1A ops set aside when D2/D1B borrows D1A for Pass-2 or relaunch
+	logic [1:0]            saved_cnt_q;
+	req_op_t               saved_op_q [0:1];
+
+	// D1B stage registers (registered M10K + MMU outputs feeding FF-to-FF tag compare, 4:1 way mux & SB CAM)
+	logic                  d1b_valid_q;
+	logic                  d1b_stale_q;      // Set ONLY if non-idle FSM ran while D1B was waiting
+	req_op_t               d1b_op_q;
+	logic                  d1b_pass2_q;
+	logic [7:0]            d1b_set_idx_q;
+	logic [2:0]            d1b_orig_off_q;
+	(* maxfan = 8 *) logic [31:0] d1b_ea_munged_q;
+	(* dont_merge, maxfan = 2 *) logic [11:3] d1b_cam_ea_lo_q;
+	logic                  d1b_align_pre_q;
+	logic [31:0]           d1b_align_dsisr_q;
+	logic                  d1b_dabr_hit_q;
+	logic                  d1b_cross_dw_q;
+	logic [31:3]           d1b_next_dw_ea_q;
+	logic [63:0]           d1b_st_fmt64_q;
+	logic [2:0]            d1b_bsel_idx_q [0:7];
+	logic [7:0]            d1b_bsel_p0_q;
+	logic [7:0]            d1b_bsel_en_q;
+	logic [7:0]            d1b_bsel_sext_q;
+	logic [WAYS-1:0]       d1b_tag_valid_q;
+	logic [19:0]           d1b_tag_rpn_q [0:WAYS-1];
+	logic [63:0]           d1b_way_data_q [0:WAYS-1];
+	logic [2:0]            d1b_plru_q;
+	logic                  d1b_mmu_valid_q;
+	logic                  d1b_mmu_hit_q;
+	logic                  d1b_mmu_miss_q;
+	(* maxfan = 4 *) logic [19:0] d1b_mmu_rpn_q;
+	logic [3:2]            d1b_mmu_wimg_q;
+	logic                  d1b_mmu_dsi_q;
+	logic                  d1b_mmu_align_q;
+	logic [31:0]           d1b_mmu_dsisr_q;
+
+	// D2 stage registers (Hard D1B -> D2 boundary with pre-muxed 64-bit hit data!)
 	logic                  d2_valid_q;
 	req_op_t               d2_op_q;
 	logic                  d2_pass2_q;
@@ -308,43 +343,50 @@ module ppc604_dcache_vipt (
 	logic                  d2_non_spec_q;
 	logic                  d2_is_word_q;
 	logic                  d2_is_hint_q;
+	logic                  d2_is_icbi_q;
 	logic                  d2_fast_imm_q;
 	logic                  d2_fast_ld_q;
 	logic                  d2_fast_st_q;
 	logic                  d2_fast_cop_q;
+	(* dont_merge *) logic d2_fsm_mmu_q;
+	(* dont_merge *) logic d2_fsm_word_q;
+	(* dont_merge *) logic d2_fsm_cop_q;
+	(* dont_merge *) logic d2_fsm_icbi_q;
+	(* dont_merge *) logic d2_fsm_zero_q;
 	logic                  d2_p2_cand_q;
-	logic                  d2_mmu_pend_q;
-	logic                  d2_word_act_q;
 	logic                  d2_data_stale_q;
 	logic [63:0]           d2_way_data_q [0:WAYS-1];
+	logic [4:0]            d2_way_lfs_p_q [0:WAYS-1];
 	logic [WAYS-1:0]       d2_way_hit_q;
-	(* maxfan = 16 *) logic       d2_any_way_hit_q;
-	logic [1:0]            d2_hit_way_idx_q;
+	(* maxfan = 4 *) logic       d2_any_way_hit_q;
+	(* maxfan = 16 *) logic [1:0] d2_hit_way_idx_q;
+	(* dont_merge, maxfan = 8 *) logic [1:0] d2_dp_way_idx_q;
 	logic [2:0]            d2_plru_q;
 	logic                  d2_mmu_valid_q;
 	logic                  d2_mmu_hit_q;
 	logic                  d2_mmu_miss_q;
-	logic [19:0]           d2_rpn_q;
+	(* maxfan = 8 *) logic [19:0] d2_rpn_q;
 	logic [3:2]            d2_wimg_hi_q;
+	(* dont_merge *) logic [3:2]  d2_sb_wimg_q;
 	logic                  d2_exc_valid_q;
 	logic                  d2_exc_align_q;
 	logic [31:0]           d2_dsisr_q;
 	logic [31:0]           d2_dar_q;
-	logic [11:3]           d2_ea_munged_lo_q;
+	(* maxfan = 8 *) logic [11:3] d2_ea_munged_lo_q;
+	(* dont_merge *) logic [28:0] d2_cam_pa_dw_q;
 	logic [31:3]           d2_next_dw_ea_q;
 	logic [63:0]           d2_st_fmt64_q;
 	logic                  d2_cross_dw_q;
 
 	// Resolved D2 buffers for multi-cycle operations (refill / uncached / pass-2)
-	logic                  d2_resolved_q;
+	(* maxfan = 16 *) logic d2_resolved_q;
 	logic [63:0]           d2_resolved_dw_q;
-	logic [1:0]            d2_resolved_way_q;
-	logic                  d2_resolved_hit_q;
 	logic [63:0]           d2_pass0_dw_q;
 	logic [63:0]           d2_pass0_rot_q;
 
 	// Saved Pass-0 store half for unaligned BE doubleword-crossing stores
 	logic [28:0]           p0_st_pa_dw_q;
+	(* dont_merge *) logic [28:0] p0_cam_pa_dw_q;
 	logic [7:0]            p0_st_set_q;
 	logic [1:0]            p0_st_way_q;
 	logic                  p0_st_way_v_q;
@@ -370,10 +412,8 @@ module ppc604_dcache_vipt (
 	logic [3:0]            sb_way_valid_q;   // Separate from sb[] so unpinning never splits LAB ENAs!
 	logic [3:0]            sb_coal_prev_q;   // Precomputed PA/set/way/attr match with preceding SB slot
 	(* maxfan = 32 *) logic [1:0] sb_head;          // Next entry to drain
-	(* maxfan = 8  *) logic [1:0] sb_head_cam_q;    // Replicated local copy for D2 byte-CAM LUTs
-	logic [1:0]            sb_commit_ptr;    // Next speculative entry awaiting wb_store_commit
-	(* maxfan = 16 *) logic [1:0] sb_prev_cptr_q;   // Pre-registered (sb_commit_ptr - 1)
-	(* maxfan = 16 *) logic [1:0] sb_next_cptr_q;   // Pre-registered (sb_commit_ptr + 1)
+	(* maxfan = 4  *) logic [1:0] sb_head_cam_q;    // Replicated local copy for D2 byte-CAM LUTs
+	(* maxfan = 16 *) logic [1:0] sb_commit_ptr;    // Next speculative entry awaiting wb_store_commit
 	(* maxfan = 32 *) logic [1:0] sb_tail;          // Next free slot to allocate
 	(* maxfan = 32 *) logic [2:0] sb_count;
 	(* maxfan = 32 *) logic [2:0] sb_comm_cnt_q;    // Registered committed-entry count
@@ -449,14 +489,16 @@ module ppc604_dcache_vipt (
 		S_PRI_TAG     = (28'd1 << B_PRI_TAG)
 	} dc_state_t;
 
-	(* syn_encoding = "user", maxfan = 32 *) dc_state_t state;
+	(* syn_encoding = "user" *) dc_state_t state;
 	dc_state_t             fsm_next_state_q;
 	dc_state_t             fsm_tag_ret_state_q;
 	logic [WAYS-1:0]       fsm_way_pinned_q;
 	logic [1:0]            fsm_d2_vic_way_q;
 	logic                  fsm_d2_vic_dirty_q;
 	logic [19:0]           fsm_d2_vic_rpn_q;
-	logic [WAYS-1:0]       fsm_lat_hit_q;
+	logic                  fsm_lat_any_hit_q;
+	logic [1:0]            fsm_lat_hit_way_q;
+	logic                  fsm_lat_hit_dirty_q;
 	l1d_tag_t              fsm_lat_tag_q [0:WAYS-1];
 	logic [2:0]            fsm_lat_plru_q;
 	logic [63:0]           fsm_lat_data_q [0:WAYS-1];
@@ -485,12 +527,13 @@ module ppc604_dcache_vipt (
 	logic [7:0]            fsm_req_set_q;    // Primary target set
 	logic [7:0]            fsm_cur_set_q;    // Active set for WB / invalidate
 	logic [1:0]            fsm_way_q;
-	logic [1:0]            fsm_beat_q;
+	(* maxfan = 16 *) logic [1:0] fsm_beat_q;
 	logic                  fsm_after_wb_fill_q;
 	logic                  fsm_after_wb_zero_q;
 	logic                  fsm_snoop_set2_q; // 32 KB mode second snoop set pending
 	logic                  fsm_snoop_we_q;
 	logic                  fsm_unc_lo_q;     // Second 32-bit word of 64-bit uncached op
+	logic                  fsm_unc_no_lo_q;  // Registered (d2_st_dw_be[3:0] == 4'b0000) for S_UNC_REQ
 	logic [31:0]           fsm_unc_hi_q;
 	logic [1:0]            fsm_sb_dw_q;      // Registered sb[sb_head].pa_dw[1:0] for S_FILL_WR merge
 	logic [7:0]            fsm_sb_be_q;      // Registered sb[sb_head].be for S_FILL_WR / S_SB_UNC_REQ
@@ -516,86 +559,179 @@ module ppc604_dcache_vipt (
 	assign sb_drain_empty = (sb_count == 3'd0) & ~pf_pend_q & state[B_IDLE];
 
 	// =========================================================================
-	// D1 Combinational Logic: Hard Boundary Right After M10K + 20b Tag Eq + DABR
+	// D1A Stage Combinational Precompute (100% FF-driven from d1a_op_q; ZERO MMU/M10K logic!)
 	// =========================================================================
-	logic [WAYS-1:0]       d1_tag_match_raw;
-	logic [WAYS-1:0]       d1_way_hit;
-	logic [2:0]            d1_le_xor;
-	logic [31:0]           d1_ea_munged;
-	logic                  d1_align_w, d1_align_le, d1_align_s, d1_align_z, d1_align_pre;
-	logic                  d1_dabr_hit;
-	logic                  d1_exc_valid;
-	logic                  d1_exc_is_align;
-	logic [31:0]           d1_exc_dsisr;
-	logic [31:0]           d1_exc_dar;
-	logic                  d1_cross_dw;
+	logic [2:0]            d1a_le_xor;
+	logic [31:0]           d1a_ea_munged;
+	logic                  d1a_align_w, d1a_align_le, d1a_align_s, d1a_align_z, d1a_align_pre;
+	logic [31:0]           d1a_align_dsisr_c;
+	logic                  d1a_dabr_hit;
+	logic                  d1a_cross_dw;
+
+	always_comb begin
+		d1a_le_xor        = le_xor_of(msr_le, d1a_op_q.cop, d1a_op_q.size);
+		d1a_ea_munged     = {d1a_op_q.ea[31:3], d1a_op_q.ea[2:0] ^ d1a_le_xor};
+		d1a_align_dsisr_c = align_dsisr_of(d1a_op_q.insn);
+
+		// Alignment checks on pass 0 (unmunged EA)
+		d1a_align_w = ~d1a_pass2_q & (d1a_op_q.cop == COP_WORD) & (d1a_op_q.rd | d1a_op_q.we) &
+		              (d1a_op_q.is_multi | d1a_op_q.is_fp | (d1a_op_q.resv != RESV_NONE)) &
+		              (d1a_op_q.ea[1:0] != 2'b00);
+
+		d1a_align_le = ~d1a_pass2_q & msr_le & (d1a_op_q.cop == COP_WORD) & (d1a_op_q.rd | d1a_op_q.we) &
+		               (d1a_op_q.is_multi | d1a_op_q.ljust | (d1a_op_q.str_bytes != 7'd0) |
+		                ((d1a_op_q.size == 4'd8) & (d1a_op_q.ea[2:0] != 3'b000)) |
+		                ((d1a_op_q.size == 4'd4) & (d1a_op_q.ea[1:0] != 2'b00)) |
+		                ((d1a_op_q.size == 4'd2) & d1a_op_q.ea[0]));
+
+		d1a_align_s = ~d1a_pass2_q & (d1a_op_q.str_bytes != 7'd0) &
+		              (({1'b0, d1a_op_q.ea[11:0]} + {6'd0, d1a_op_q.str_bytes} - 13'd1) >= 13'd4096) &
+		              ((d1a_op_q.ea[1:0] != 2'b00) | (&d1a_op_q.ea[27:12]));
+
+		d1a_align_z = (d1a_op_q.cop == COP_ZERO) & (~hid0_dce | hid0_dlock);
+
+		d1a_align_pre = ~d1a_op_q.is_ext &
+		                ~((d1a_op_q.cop == COP_DCBT) | (d1a_op_q.cop == COP_DCBTST)) &
+		                (d1a_align_w | d1a_align_le | d1a_align_s | d1a_align_z);
+
+		// Unaligned BE op crossing 64-bit doubleword boundary
+		d1a_cross_dw = ~d1a_pass2_q & ~msr_le & (d1a_op_q.cop == COP_WORD) & (d1a_op_q.rd | d1a_op_q.we) &
+		               ~d1a_op_q.is_ext & (({1'b0, d1a_op_q.ea[2:0]} + d1a_op_q.size) > 4'd8);
+
+		// DABR match (MPC604UM §2.1.2.3: loads/stores and dcbz, qualified by BT == MSR[DR])
+		d1a_dabr_hit = (dabr[2] == msr_dr) & (d1a_op_q.ea[31:3] == dabr[31:3]) &
+		               (((d1a_op_q.cop == COP_WORD) & ((d1a_op_q.rd & dabr[0]) | (d1a_op_q.we & dabr[1]))) |
+		                ((d1a_op_q.cop == COP_ZERO) & dabr[1]));
+	end
+
+	// Precompute D2 load byte-lane selects in D1A (pure FF logic, zero M10K dependency!)
+	logic [2:0]            d1a_bsel_idx_c [0:7];
+	logic [7:0]            d1a_bsel_p0_c;
+	logic [7:0]            d1a_bsel_en_c;
+	logic [7:0]            d1a_bsel_sext_c;
+	logic [3:0]            d1a_win_pos_tmp;
+
+	always_comb begin
+		d1a_win_pos_tmp = 4'd0;
+		for (int k = 0; k < 8; k++) begin
+			d1a_bsel_en_c[k]   = 1'b0;
+			d1a_bsel_sext_c[k] = 1'b0;
+			d1a_win_pos_tmp    = {1'b0, d1a_orig_off_q};
+
+			if (d1a_op_q.size == 4'd8) begin
+				d1a_bsel_en_c[k] = 1'b1;
+				d1a_win_pos_tmp  = {1'b0, d1a_orig_off_q} + (4'd7 - 4'(k));
+			end else if (k < 4) begin
+				if (d1a_op_q.brev) begin
+					if (d1a_op_q.size == 4'd4) begin
+						d1a_bsel_en_c[k] = 1'b1;
+						d1a_win_pos_tmp  = {1'b0, d1a_orig_off_q} + 4'(k);
+					end else if (k < 2) begin
+						d1a_bsel_en_c[k] = 1'b1;
+						d1a_win_pos_tmp  = {1'b0, d1a_orig_off_q} + 4'(k);
+					end
+				end else if (d1a_op_q.ljust) begin
+					if ((4'd3 - 4'(k)) < d1a_op_q.size)
+						d1a_bsel_en_c[k] = 1'b1;
+					d1a_win_pos_tmp = {1'b0, d1a_orig_off_q} + (4'd3 - 4'(k));
+				end else if (d1a_op_q.size == 4'd1) begin
+					if (k == 0)
+						d1a_bsel_en_c[k] = 1'b1;
+					d1a_win_pos_tmp = {1'b0, d1a_orig_off_q};
+				end else if (d1a_op_q.size == 4'd2) begin
+					if (k < 2) begin
+						d1a_bsel_en_c[k] = 1'b1;
+						d1a_win_pos_tmp  = {1'b0, d1a_orig_off_q} + (4'd1 - 4'(k));
+					end else begin
+						d1a_bsel_sext_c[k] = d1a_op_q.sext;
+					end
+				end else begin
+					d1a_bsel_en_c[k] = 1'b1;
+					d1a_win_pos_tmp  = {1'b0, d1a_orig_off_q} + (4'd3 - 4'(k));
+				end
+			end
+
+			d1a_bsel_idx_c[k] = ~d1a_win_pos_tmp[2:0];
+			d1a_bsel_p0_c[k]  = d1a_pass2_q & ~d1a_win_pos_tmp[3] & (d1a_bsel_en_c[k] | d1a_bsel_sext_c[k]);
+		end
+	end
+
+	// Precompute store formatting (stfs truncation + byte-reverse/size justify) in D1A
+	logic [31:0]           d1a_st_w32_c;
+	logic [31:0]           d1a_st_fmt32_c;
+	logic [63:0]           d1a_st_fmt64_c;
+
+	always_comb begin
+		if (d1a_op_q.is_fp & d1a_op_q.is_fsgl & ~d1a_op_q.wconv_pre)
+			d1a_st_w32_c = stfs_double_to_single(d1a_op_q.wdata);
+		else
+			d1a_st_w32_c = d1a_op_q.wdata[31:0];
+
+		if (d1a_op_q.brev) begin
+			if (d1a_op_q.size == 4'd4)
+				d1a_st_fmt32_c = {d1a_st_w32_c[7:0], d1a_st_w32_c[15:8], d1a_st_w32_c[23:16], d1a_st_w32_c[31:24]};
+			else
+				d1a_st_fmt32_c = {d1a_st_w32_c[7:0], d1a_st_w32_c[15:8], 16'd0};
+		end else if (d1a_op_q.ljust) begin
+			d1a_st_fmt32_c = d1a_st_w32_c;
+		end else if (d1a_op_q.size == 4'd1) begin
+			d1a_st_fmt32_c = {d1a_st_w32_c[7:0], 24'd0};
+		end else if (d1a_op_q.size == 4'd2) begin
+			d1a_st_fmt32_c = {d1a_st_w32_c[15:0], 16'd0};
+		end else begin
+			d1a_st_fmt32_c = d1a_st_w32_c;
+		end
+
+		d1a_st_fmt64_c = (d1a_op_q.size == 4'd8) ? d1a_op_q.wdata : {d1a_st_fmt32_c, 32'd0};
+	end
+
+	// =========================================================================
+	// D1B Stage Combinational Logic: Pure FF-to-FF 20b Tag Eq, 4:1 Way Mux & Faults
+	// =========================================================================
+	logic [WAYS-1:0]       d1b_tag_match_raw;
+	logic [WAYS-1:0]       d1b_way_hit;
+	logic [1:0]            d1b_hit_way_idx;
+	logic                  d1b_exc_valid;
+	logic                  d1b_exc_is_align;
+	logic [31:0]           d1b_exc_dsisr;
+	logic [31:0]           d1b_exc_dar;
 
 	always_comb begin
 		for (int w = 0; w < WAYS; w++) begin
-			d1_tag_match_raw[w] = tag_ram_q[w].valid & (tag_ram_q[w].rpn == mmu_d1_rpn);
-			d1_way_hit[w]       = mmu_d1_valid & mmu_d1_hit & d1_tag_match_raw[w];
+			d1b_tag_match_raw[w] = d1b_tag_valid_q[w] & (d1b_tag_rpn_q[w] == d1b_mmu_rpn_q);
+			d1b_way_hit[w]       = d1b_mmu_valid_q & d1b_mmu_hit_q & d1b_tag_match_raw[w];
 		end
 
-		d1_le_xor    = le_xor_of(msr_le, d1_op_q.cop, d1_op_q.size);
-		d1_ea_munged = {d1_op_q.ea[31:3], d1_op_q.ea[2:0] ^ d1_le_xor};
-
-		// Alignment checks on pass 0 (unmunged EA)
-		d1_align_w = ~d1_pass2_q & (d1_op_q.cop == COP_WORD) & (d1_op_q.rd | d1_op_q.we) &
-		             (d1_op_q.is_multi | d1_op_q.is_fp | (d1_op_q.resv != RESV_NONE)) &
-		             (d1_op_q.ea[1:0] != 2'b00);
-
-		d1_align_le = ~d1_pass2_q & msr_le & (d1_op_q.cop == COP_WORD) & (d1_op_q.rd | d1_op_q.we) &
-		              (d1_op_q.is_multi | d1_op_q.ljust | (d1_op_q.str_bytes != 7'd0) |
-		               ((d1_op_q.size == 4'd8) & (d1_op_q.ea[2:0] != 3'b000)) |
-		               ((d1_op_q.size == 4'd4) & (d1_op_q.ea[1:0] != 2'b00)) |
-		               ((d1_op_q.size == 4'd2) & d1_op_q.ea[0]));
-
-		d1_align_s = ~d1_pass2_q & (d1_op_q.str_bytes != 7'd0) &
-		             (({1'b0, d1_op_q.ea[11:0]} + {6'd0, d1_op_q.str_bytes} - 13'd1) >= 13'd4096) &
-		             ((d1_op_q.ea[1:0] != 2'b00) | (&d1_op_q.ea[27:12]));
-
-		d1_align_z = (d1_op_q.cop == COP_ZERO) & (~hid0_dce | hid0_dlock);
-
-		d1_align_pre = ~d1_op_q.is_ext &
-		               ~((d1_op_q.cop == COP_DCBT) | (d1_op_q.cop == COP_DCBTST)) &
-		               (d1_align_w | d1_align_le | d1_align_s | d1_align_z);
-
-		// Unaligned BE op crossing 64-bit doubleword boundary
-		d1_cross_dw = ~d1_pass2_q & ~msr_le & (d1_op_q.cop == COP_WORD) & (d1_op_q.rd | d1_op_q.we) &
-		              ~d1_op_q.is_ext & (({1'b0, d1_op_q.ea[2:0]} + d1_op_q.size) > 4'd8);
-
-		// DABR match (MPC604UM §2.1.2.3: loads/stores and dcbz, qualified by BT == MSR[DR])
-		d1_dabr_hit = (dabr[2] == msr_dr) & (d1_op_q.ea[31:3] == dabr[31:3]) &
-		              (((d1_op_q.cop == COP_WORD) & ((d1_op_q.rd & dabr[0]) | (d1_op_q.we & dabr[1]))) |
-		               ((d1_op_q.cop == COP_ZERO) & dabr[1]));
+		d1b_hit_way_idx = {d1b_tag_match_raw[3] | d1b_tag_match_raw[2],
+		                   d1b_tag_match_raw[3] | d1b_tag_match_raw[1]};
 
 		// Exception priority: Pre-translation Alignment (0x0600) > MMU DSI (0x0300) >
 		// dcbz W/I Alignment (0x0600) > DABR DSI (0x0300)
-		d1_exc_valid    = 1'b0;
-		d1_exc_is_align = 1'b0;
-		d1_exc_dsisr    = 32'd0;
-		d1_exc_dar      = d1_ea_munged;
+		d1b_exc_valid    = 1'b0;
+		d1b_exc_is_align = 1'b0;
+		d1b_exc_dsisr    = 32'd0;
+		d1b_exc_dar      = d1b_ea_munged_q;
 
-		if (d1_align_pre) begin
-			d1_exc_valid    = 1'b1;
-			d1_exc_is_align = 1'b1;
-			d1_exc_dsisr    = align_dsisr_of(d1_op_q.insn);
-			d1_exc_dar      = d1_op_q.ea;            // Unmunged EA on 0x0600 Alignment!
-		end else if (mmu_d1_valid & mmu_d1_dsi_fault) begin
-			d1_exc_valid    = 1'b1;
-			d1_exc_is_align = 1'b0;
-			d1_exc_dsisr    = mmu_d1_dsisr;
-			d1_exc_dar      = d1_ea_munged;          // Munged EA on 0x0300 DSI!
-		end else if (mmu_d1_valid & mmu_d1_align_fault) begin
-			d1_exc_valid    = 1'b1;
-			d1_exc_is_align = 1'b1;
-			d1_exc_dsisr    = align_dsisr_of(d1_op_q.insn);
-			d1_exc_dar      = d1_op_q.ea;            // Unmunged EA on dcbz W/I 0x0600 Alignment!
-		end else if (mmu_d1_valid & mmu_d1_hit & d1_dabr_hit) begin
-			d1_exc_valid    = 1'b1;
-			d1_exc_is_align = 1'b0;
-			d1_exc_dsisr    = DSISR_DABR | (d1_op_q.we ? DSISR_STORE : 32'd0);
-			d1_exc_dar      = d1_ea_munged;
+		if (d1b_align_pre_q) begin
+			d1b_exc_valid    = 1'b1;
+			d1b_exc_is_align = 1'b1;
+			d1b_exc_dsisr    = d1b_align_dsisr_q;
+			d1b_exc_dar      = d1b_op_q.ea;           // Unmunged EA on 0x0600 Alignment!
+		end else if (d1b_mmu_valid_q & d1b_mmu_dsi_q) begin
+			d1b_exc_valid    = 1'b1;
+			d1b_exc_is_align = 1'b0;
+			d1b_exc_dsisr    = d1b_mmu_dsisr_q;
+			d1b_exc_dar      = d1b_ea_munged_q;       // Munged EA on 0x0300 DSI!
+		end else if (d1b_mmu_valid_q & d1b_mmu_align_q) begin
+			d1b_exc_valid    = 1'b1;
+			d1b_exc_is_align = 1'b1;
+			d1b_exc_dsisr    = d1b_align_dsisr_q;
+			d1b_exc_dar      = d1b_op_q.ea;           // Unmunged EA on dcbz W/I 0x0600 Alignment!
+		end else if (d1b_mmu_valid_q & d1b_mmu_hit_q & d1b_dabr_hit_q) begin
+			d1b_exc_valid    = 1'b1;
+			d1b_exc_is_align = 1'b0;
+			d1b_exc_dsisr    = DSISR_DABR | (d1b_op_q.we ? DSISR_STORE : 32'd0);
+			d1b_exc_dar      = d1b_ea_munged_q;
 		end
 	end
 
@@ -612,86 +748,9 @@ module ppc604_dcache_vipt (
 		end
 	endfunction
 
-	// Precompute D2 load byte-lane selects in D1 (pure FF logic, zero M10K dependency!)
-	logic [2:0]            d1_bsel_idx_c [0:7];
-	logic [7:0]            d1_bsel_p0_c;
-	logic [7:0]            d1_bsel_en_c;
-	logic [7:0]            d1_bsel_sext_c;
-	logic [3:0]            d1_win_pos_tmp;
-
-	always_comb begin
-		d1_win_pos_tmp = 4'd0;
-		for (int k = 0; k < 8; k++) begin
-			d1_bsel_en_c[k]   = 1'b0;
-			d1_bsel_sext_c[k] = 1'b0;
-			d1_win_pos_tmp    = {1'b0, d1_orig_off_q};
-
-			if (d1_op_q.size == 4'd8) begin
-				d1_bsel_en_c[k] = 1'b1;
-				d1_win_pos_tmp  = {1'b0, d1_orig_off_q} + (4'd7 - 4'(k));
-			end else if (k < 4) begin
-				if (d1_op_q.brev) begin
-					if (d1_op_q.size == 4'd4) begin
-						d1_bsel_en_c[k] = 1'b1;
-						d1_win_pos_tmp  = {1'b0, d1_orig_off_q} + 4'(k);
-					end else if (k < 2) begin
-						d1_bsel_en_c[k] = 1'b1;
-						d1_win_pos_tmp  = {1'b0, d1_orig_off_q} + 4'(k);
-					end
-				end else if (d1_op_q.ljust) begin
-					if ((4'd3 - 4'(k)) < d1_op_q.size)
-						d1_bsel_en_c[k] = 1'b1;
-					d1_win_pos_tmp = {1'b0, d1_orig_off_q} + (4'd3 - 4'(k));
-				end else if (d1_op_q.size == 4'd1) begin
-					if (k == 0)
-						d1_bsel_en_c[k] = 1'b1;
-					d1_win_pos_tmp = {1'b0, d1_orig_off_q};
-				end else if (d1_op_q.size == 4'd2) begin
-					if (k < 2) begin
-						d1_bsel_en_c[k] = 1'b1;
-						d1_win_pos_tmp  = {1'b0, d1_orig_off_q} + (4'd1 - 4'(k));
-					end else begin
-						d1_bsel_sext_c[k] = d1_op_q.sext;
-					end
-				end else begin
-					d1_bsel_en_c[k] = 1'b1;
-					d1_win_pos_tmp  = {1'b0, d1_orig_off_q} + (4'd3 - 4'(k));
-				end
-			end
-
-			d1_bsel_idx_c[k] = ~d1_win_pos_tmp[2:0];
-			d1_bsel_p0_c[k]  = d1_pass2_q & ~d1_win_pos_tmp[3] & (d1_bsel_en_c[k] | d1_bsel_sext_c[k]);
-		end
-	end
-
-	// Precompute D1 store formatting (stfs truncation + byte-reverse/size justify) before D1->D2 FF boundary
-	logic [31:0]           d1_st_w32_c;
-	logic [31:0]           d1_st_fmt32_c;
-	logic [63:0]           d1_st_fmt64_c;
-
-	always_comb begin
-		if (d1_op_q.is_fp & d1_op_q.is_fsgl & ~d1_op_q.wconv_pre)
-			d1_st_w32_c = stfs_double_to_single(d1_op_q.wdata);
-		else
-			d1_st_w32_c = d1_op_q.wdata[31:0];
-
-		if (d1_op_q.brev) begin
-			if (d1_op_q.size == 4'd4)
-				d1_st_fmt32_c = {d1_st_w32_c[7:0], d1_st_w32_c[15:8], d1_st_w32_c[23:16], d1_st_w32_c[31:24]};
-			else
-				d1_st_fmt32_c = {d1_st_w32_c[7:0], d1_st_w32_c[15:8], 16'd0};
-		end else if (d1_op_q.ljust) begin
-			d1_st_fmt32_c = d1_st_w32_c;
-		end else if (d1_op_q.size == 4'd1) begin
-			d1_st_fmt32_c = {d1_st_w32_c[7:0], 24'd0};
-		end else if (d1_op_q.size == 4'd2) begin
-			d1_st_fmt32_c = {d1_st_w32_c[15:0], 16'd0};
-		end else begin
-			d1_st_fmt32_c = d1_st_w32_c;
-		end
-
-		d1_st_fmt64_c = (d1_op_q.size == 4'd8) ? d1_op_q.wdata : {d1_st_fmt32_c, 32'd0};
-	end
+	function automatic logic [4:0] lfs_word_pred(input logic [30:0] w);
+		lfs_word_pred = {(w[30:24] == 7'd0), ~w[23], (w[22:16] != 7'd0), (w[15:8] != 8'd0), (w[7:0] != 8'd0)};
+	endfunction
 
 	// =========================================================================
 	// D2 Stage: Registered 4:1 Way Mux, Flat 1-LUT6 SB CAM & Predecoded Byte Mux
@@ -713,14 +772,12 @@ module ppc604_dcache_vipt (
 	logic [1:0]            d2_sb_win_slot [0:7];
 
 	always_comb begin
-		// Level 1: 6-input 4:1 way mux in parallel with 1-LUT4 d2_sb_any_byte & 1-LUT6 d2_sb_win_slot
-		d2_way_mux_dw = d2_way_data_q[d2_hit_way_idx_q];
+		d2_way_mux_dw = d2_way_data_q[d2_dp_way_idx_q];
+		d2_raw_hit    = d2_any_way_hit_q;
+		d2_raw_way    = d2_hit_way_idx_q;
 
-		d2_raw_hit = d2_any_way_hit_q;
-		d2_raw_way = d2_hit_way_idx_q;
-
-		d2_eff_hit = d2_resolved_q ? d2_resolved_hit_q : d2_raw_hit;
-		d2_eff_way = d2_resolved_q ? d2_resolved_way_q : d2_raw_way;
+		d2_eff_hit = d2_raw_hit;
+		d2_eff_way = d2_raw_way;
 
 		d2_pa_dw   = {d2_rpn_q, d2_ea_munged_lo_q[11:3]};
 		d2_is_hint = d2_is_hint_q;
@@ -730,7 +787,7 @@ module ppc604_dcache_vipt (
 		d2_is_unc  = d2_is_word & (d2_is_ci | ~hid0_dce | (hid0_dlock & ~d2_eff_hit) |
 		                           (d2_op_q.we & d2_is_wt & ~d2_eff_hit));
 
-		// Single 5-input LUT6 merge of (SB mux, resolved DW, L1D way mux)
+		// Single 5-input LUT6 merge of (SB mux, resolved DW, L1D 4:1 way mux)
 		for (int b = 0; b < 8; b++) begin
 			d2_sb_any_byte[b]      = |d2_sb_byte_hit_q[b];
 			d2_sb_win_slot[b]      = newest_sb_slot(sb_head_cam_q, d2_sb_byte_hit_q[b]);
@@ -744,7 +801,11 @@ module ppc604_dcache_vipt (
 	// Flat byte-lane mux: Pass-0 bytes are pre-rotated & pre-masked in S_D1_RELAUNCH so Pass-2 + sext + en fit in 1 LUT6!
 	(* keep = 1 *) logic [7:0] d2_m_byte [0:7];
 	logic [63:0]           d2_rdata_comb;
-	logic [31:0]           d2_lfs_word;
+	logic [4:0]            d2_way_lfs_p;
+	logic [4:0]            d2_res_lfs_p;
+	logic [4:0]            d2_sb_lfs_p;
+	logic [3:0]            d2_sb_hit_lfs;
+	logic [4:0]            d2_mrg_lfs_p;
 
 	always_comb begin
 		for (int k = 0; k < 8; k++) begin
@@ -756,12 +817,20 @@ module ppc604_dcache_vipt (
 			                             : {8{d2_bsel_sext_q[k] & d2_m_byte[k][7]}});
 		end
 
-		// lfs is architecturally word-aligned (offset 0 or 4): bypass byte rotator completely!
-		d2_lfs_word = d2_orig_off_q[2] ? d2_merged_dw[31:0] : d2_merged_dw[63:32];
+		// 3-LUT lfs single-precision denormal detect using D1B->D2 pre-reduced per-way byte predicates
+		d2_way_lfs_p     = d2_way_lfs_p_q[d2_dp_way_idx_q];
+		d2_res_lfs_p     = lfs_word_pred(d2_orig_off_q[2] ? d2_resolved_dw_q[30:0] : d2_resolved_dw_q[62:32]);
+		d2_sb_lfs_p      = lfs_word_pred(d2_orig_off_q[2] ? d2_sb_mux_dw[30:0]     : d2_sb_mux_dw[62:32]);
+		d2_sb_hit_lfs    = d2_orig_off_q[2] ? d2_sb_any_byte[3:0] : d2_sb_any_byte[7:4];
+		d2_mrg_lfs_p[4]  = d2_sb_hit_lfs[3] ? d2_sb_lfs_p[4] : (d2_resolved_q ? d2_res_lfs_p[4] : d2_way_lfs_p[4]);
+		d2_mrg_lfs_p[3]  = d2_sb_hit_lfs[2] ? d2_sb_lfs_p[3] : (d2_resolved_q ? d2_res_lfs_p[3] : d2_way_lfs_p[3]);
+		d2_mrg_lfs_p[2]  = d2_sb_hit_lfs[2] ? d2_sb_lfs_p[2] : (d2_resolved_q ? d2_res_lfs_p[2] : d2_way_lfs_p[2]);
+		d2_mrg_lfs_p[1]  = d2_sb_hit_lfs[1] ? d2_sb_lfs_p[1] : (d2_resolved_q ? d2_res_lfs_p[1] : d2_way_lfs_p[1]);
+		d2_mrg_lfs_p[0]  = d2_sb_hit_lfs[0] ? d2_sb_lfs_p[0] : (d2_resolved_q ? d2_res_lfs_p[0] : d2_way_lfs_p[0]);
 	end
 
 	assign d2_rdata        = d2_rdata_comb;
-	assign d2_rdata_denorm = (d2_lfs_word[30:23] == 8'd0) & (d2_lfs_word[22:0] != 23'd0);
+	assign d2_rdata_denorm = d2_mrg_lfs_p[4] & d2_mrg_lfs_p[3] & (d2_mrg_lfs_p[2] | d2_mrg_lfs_p[1] | d2_mrg_lfs_p[0]);
 
 	// D2 Store 128-bit window shift & byte-enable generation (operates on pre-formatted d2_st_fmt64_q FF!)
 	logic [127:0]          d2_st_raw128;
@@ -830,24 +899,21 @@ module ppc604_dcache_vipt (
 	wire d2_non_spec_blk = d2_needs_non_spec & wb_older_busy;
 	wire d2_ld_data_ok   = (~d2_is_ci & hid0_dce & d2_eff_hit & ~d2_data_stale_q) | d2_resolved_q;
 	wire d2_st_data_ok   = d2_is_ci | d2_is_wt | ~hid0_dce | hid0_dlock | d2_eff_hit;
+	wire d2_body_ready_c = (d2_fast_ld_q  & d2_ld_data_ok) |
+	                       (d2_fast_st_q  & ((d2_is_stwcx & ~d2_stwcx_cond_ok) | (d2_st_data_ok & sb_has_space))) |
+	                       (d2_fast_cop_q & ((~hid0_dce & ~d2_is_icbi_q) | d2_resolved_q));
+	wire d2_p2_body_c    = d2_p2_cand_q & (d2_op_q.rd ? d2_ld_data_ok : d2_st_data_ok);
 
-	wire d2_hit_ready_fast = d2_valid_q & ~wb_flush & (
-	                         d2_fast_imm_q |
-	                         (~d2_non_spec_blk & (
-	                             (d2_fast_ld_q  & d2_ld_data_ok) |
-	                             (d2_fast_st_q  & ((d2_is_stwcx & ~d2_stwcx_cond_ok) | (d2_st_data_ok & sb_has_space))) |
-	                             (d2_fast_cop_q & ((~hid0_dce & (d2_op_q.cop != COP_ICBI)) | d2_resolved_q))
-	                         )));
+	wire d2_hit_ready_fast = d2_valid_q & ~wb_flush & (d2_fast_imm_q | (~d2_non_spec_blk & d2_body_ready_c));
 
-	wire d2_step_pass2 = d2_valid_q & ~wb_flush & d2_p2_cand_q & ~d2_non_spec_blk &
-	                     (d2_op_q.rd ? d2_ld_data_ok : d2_st_data_ok);
+	wire d2_step_pass2 = d2_valid_q & ~wb_flush & ~d2_non_spec_blk & d2_p2_body_c;
 
 	wire d2_need_fsm   = d2_valid_q & ~wb_flush & (
-	                     d2_mmu_pend_q |
+	                     d2_fsm_mmu_q |
 	                     (~d2_non_spec_blk & (
-	                         (d2_word_act_q & (d2_op_q.rd ? ~d2_ld_data_ok
+	                         (d2_fsm_word_q & (d2_op_q.rd ? ~d2_ld_data_ok
 	                                                      : (~(d2_is_stwcx & ~d2_stwcx_cond_ok) & ~d2_st_data_ok))) |
-	                         (d2_fast_cop_q & ~(~hid0_dce & (d2_op_q.cop != COP_ICBI)) & ~d2_resolved_q)
+	                         (d2_fsm_cop_q  & ~(~hid0_dce & ~d2_fsm_icbi_q) & ~d2_resolved_q)
 	                     )));
 
 	logic d2_hit_ready_ref;
@@ -920,10 +986,11 @@ module ppc604_dcache_vipt (
 	wire d2_blocking = d2_valid_q & ~d2_retiring & ~wb_flush;
 
 	// Fast 2-LUT store-buffer push qualification using D1->D2 registered d2_fast_st_q
-	wire d2_store_push_ok = state[B_IDLE] & d2_valid_q & ~wb_flush & wb_ready &
-	                        d2_fast_st_q & sb_has_space &
-	                        (~d2_is_stwcx | (~wb_older_busy & d2_stwcx_cond_ok)) &
-	                        d2_st_data_ok;
+	wire d2_store_push_idle_c = d2_valid_q & ~wb_flush & wb_ready &
+	                            d2_fast_st_q & sb_has_space &
+	                            (~d2_is_stwcx | (~wb_older_busy & d2_stwcx_cond_ok)) &
+	                            d2_st_data_ok;
+	wire d2_store_push_ok     = state[B_IDLE] & d2_store_push_idle_c;
 
 	// Committed Store Buffer head classification
 	wire sb_head_comm_cache = sb[sb_head].valid & sb[sb_head].committed & ~sb[sb_head].is_unc & sb_way_valid_q[sb_head];
@@ -942,27 +1009,55 @@ module ppc604_dcache_vipt (
 
 	// Trigger 1-cycle registered M10K drain via S_FSM_WR (sb_head_comm_cache & urgent_bg == sb_head_comm_cache & urgent_bg_fast!)
 	wire sb_drain_to_fsm_wr = state[B_IDLE] & sb_head_comm_cache & ~wb_store_commit & ~d2_step_pass2 &
-	                          ((~d1_valid_q & ~ex_valid) | urgent_bg_fast | (d1_valid_q & d1_stale_q) |
-	                           d1_saved_v_q | (d2_valid_q & d2_need_fsm & ~wb_flush));
+	                          ((~d1b_valid_q & ~d1a_valid_q & ~ex_valid) | urgent_bg_fast |
+	                           (d1b_valid_q & d1b_stale_q) | (~d1b_valid_q & d1a_valid_q & d1a_stale_q) |
+	                           (saved_cnt_q != 2'd0) | (d2_valid_q & d2_need_fsm & ~wb_flush));
 
 	assign ex_ready = state[B_IDLE] & ~d2_blocking &
-	                  ~d1_saved_v_q & ~(d1_valid_q & d1_stale_q) &
+	                  (saved_cnt_q == 2'd0) &
+	                  ~(d1b_valid_q & d1b_stale_q) &
+	                  ~(d1a_valid_q & d1a_stale_q) &
 	                  ~urgent_bg & ~wb_flush;
 
 	wire ex_launch = ex_valid & ex_ready;
 
-	// Decoupled D1 saved-op restore & Store-Buffer coalesce strobes (pure FF decode, zero sb_way_valid_q cone!)
-	wire d1_restore_saved = state[B_IDLE] & ~wb_flush & ~d2_step_pass2 &
-	                        ~sb_has_comm_q & ~wb_store_commit &
-	                        ~snoop_req & ~ptw_req &
-	                        ~d2_valid_q & ~d1_valid_q & d1_saved_v_q;
+	wire d1b_step_to_d2  = state[B_IDLE] & ~wb_flush & ~d2_step_pass2 & ~d2_blocking &
+	                       d1b_valid_q & ~d1b_stale_q;
+	wire d1b_blocking    = d1b_valid_q & ~d1b_step_to_d2 & ~wb_flush;
+	wire d1a_step_to_d1b = state[B_IDLE] & ~wb_flush & ~d2_step_pass2 & ~d1b_blocking &
+	                       d1a_valid_q & ~d1a_stale_q;
 
-	wire sb_do_coal_c = ~reset & wb_store_commit &
-	                    sb[sb_commit_ptr].valid & ~sb[sb_commit_ptr].committed &
-	                    state[B_IDLE] & ~(d2_valid_q & d2_op_q.we) &
-	                    ~sb[sb_commit_ptr].pair_cont & sb_coal_prev_q[sb_commit_ptr] &
-	                    sb[sb_prev_cptr_q].valid & sb[sb_prev_cptr_q].committed &
-	                    (sb_tail == sb_next_cptr_q);
+	// Decoupled stale-D1B / stale-D1A / saved-op relaunch strobes (mutually exclusive with higher-priority S_IDLE arms!)
+	wire idle_relaunch_win = state[B_IDLE] & ~wb_flush & ~d2_valid_q &
+	                         ~sb_has_comm_q & ~snoop_req & ~ptw_req;
+	wire d1b_do_relaunch   = idle_relaunch_win & d1b_valid_q & d1b_stale_q;
+	wire d1a_do_relaunch   = idle_relaunch_win & ~d1b_valid_q & d1a_valid_q & d1a_stale_q;
+	wire d1_restore_saved  = idle_relaunch_win & ~d1b_valid_q & ~d1a_valid_q &
+	                         ~wb_store_commit & (saved_cnt_q != 2'd0);
+
+	// Per-slot constant-neighbor Store Buffer coalesce qualification (eliminates all dynamic sb_commit_ptr 4:1 muxes!)
+	logic [3:0] coal_raw_slot_c;
+	logic [3:0] coal_at_slot_c;
+	always_comb begin
+		for (int i = 0; i < 4; i++) begin
+			coal_raw_slot_c[i] = ~wb_flush & wb_store_commit & ~(d2_valid_q & d2_op_q.we) &
+			                     (sb_commit_ptr == 2'(i)) & (sb_tail == 2'(i + 2'd1)) &
+			                     sb[i].valid & ~sb[i].committed & ~sb[i].pair_cont & sb_coal_prev_q[i] &
+			                     sb[2'(i - 2'd1)].valid & sb[2'(i - 2'd1)].committed;
+			coal_at_slot_c[i]  = state[B_IDLE] & coal_raw_slot_c[i];
+		end
+	end
+
+	// Pre-compare snoop_addr against d2_pa_dw and p0_st_pa_dw_q before per-slot muxing (cuts 5 LUT levels off sb_tail -> sb_way_valid_q!)
+	wire snoop_hit_d2_c = snoop_req & snoop_we & (d2_pa_dw[28:2]     == snoop_addr);
+	wire snoop_hit_p0_c = snoop_req & snoop_we & (p0_st_pa_dw_q[28:2] == snoop_addr);
+
+	// 1-LUT6 isolated D2 leaving-idle cone & 2-LUT lwarx retire strobe
+	(* keep = 1 *) wire d2_leaving_idle_c = (wb_ready & (d2_fast_imm_q | (~(d2_needs_non_spec & wb_older_busy) & d2_body_ready_c))) |
+	                                        (~(d2_needs_non_spec & wb_older_busy) & d2_p2_body_c);
+	wire d2_lwarx_retire_c = state[B_IDLE] & wb_ready & d2_valid_q & ~wb_flush &
+	                         ~wb_older_busy & d2_is_lwarx_q & d2_fast_ld_q & d2_ld_data_ok;
+	logic fsm_resolved_nxt_c;
 
 	// Registered pass-2 relaunch address for unaligned BE doubleword-crossing access
 	wire [31:0] pass2_ea = {d2_next_dw_ea_q, 3'b000};
@@ -976,17 +1071,44 @@ module ppc604_dcache_vipt (
 
 	// Tag comparison helper for FSM secondary lookups: operates on REGISTERED S_TAG_LAT flip-flops!
 	logic [WAYS-1:0]       fsm_raw_hit_vec;
+	logic [WAYS-1:0]       fsm_raw_dirty_vec;
 	logic                  fsm_tag_any_hit;
 	logic [1:0]            fsm_tag_hit_way;
+	logic                  fsm_tag_hit_dirty;
 
 	always_comb begin
-		for (int w = 0; w < WAYS; w++)
-			fsm_raw_hit_vec[w] = tag_ram_q[w].valid & (tag_ram_q[w].rpn == fsm_rpn_q);
+		for (int w = 0; w < WAYS; w++) begin
+			fsm_raw_hit_vec[w]   = tag_ram_q[w].valid & (tag_ram_q[w].rpn == fsm_rpn_q);
+			fsm_raw_dirty_vec[w] = tag_ram_q[w].dirty;
+		end
 
-		fsm_tag_any_hit = |fsm_lat_hit_q;
-		fsm_tag_hit_way = fsm_lat_hit_q[3] ? 2'd3 :
-		                  fsm_lat_hit_q[2] ? 2'd2 :
-		                  fsm_lat_hit_q[1] ? 2'd1 : 2'd0;
+		fsm_tag_any_hit   = fsm_lat_any_hit_q;
+		fsm_tag_hit_way   = fsm_lat_hit_way_q;
+		fsm_tag_hit_dirty = fsm_lat_hit_dirty_q;
+	end
+
+	logic                  wb_keep_clean_comb;
+
+	always_comb begin
+		automatic logic set_res_v;
+		set_res_v =
+		    (state[B_VIC_SEL] & (
+		        (fsm_tag_any_hit & (d2_is_word | ((d2_op_q.cop == COP_STORE) & ~fsm_tag_hit_dirty))) |
+		        (~fsm_tag_any_hit & ~mode_604e & ~d2_is_word & (d2_op_q.cop != COP_ZERO))
+		    )) |
+		    (state[B_SYN_RES] & (
+		        (fsm_tag_any_hit & d2_valid_q &
+		         ((d2_op_q.cop == COP_FLUSH) | (d2_op_q.cop == COP_STORE) | (d2_op_q.cop == COP_INVAL)) &
+		         ~((d2_op_q.cop != COP_INVAL) & fsm_tag_hit_dirty)) |
+		        (~fsm_tag_any_hit & (fsm_owner_q != 2'd3) & (d2_op_q.cop != COP_ZERO) & ~d2_is_word)
+		    )) |
+		    (state[B_WB_REQ]   & mem_ack & (fsm_owner_q == 2'd0) & ~fsm_after_wb_fill_q & ~fsm_after_wb_zero_q) |
+		    (state[B_FILL_WR]  & (fsm_beat_q == 2'd3) & (fsm_owner_q == 2'd0)) |
+		    (state[B_ZERO_WR]  & (fsm_beat_q == 2'd3)) |
+		    (state[B_UNC_REQ]  & mem_ack & (fsm_unc_lo_q | fsm_unc_no_lo_q)) |
+		    (state[B_ICBI_REQ] & icbi_ack) |
+		    state[B_COP_INV];
+		fsm_resolved_nxt_c = ~(state[B_D1_RELAUNCH] & d2_valid_q) & (d2_resolved_q | set_res_v);
 	end
 
 	logic [31:0]           rel_ea_comb;
@@ -994,16 +1116,15 @@ module ppc604_dcache_vipt (
 	logic [2:0]            rel_cop_comb;
 	logic [1:0]            rel_resv_comb;
 	logic                  rel_ext_comb;
-	logic                  wb_keep_clean_comb;
 	logic [63:0]           ptw_dw_comb;
 	logic [63:0]           fill_beat_wdata_comb;
 
 	always_comb begin
-		rel_ea_comb        = d2_valid_q ? d2_op_q.ea     : d1_op_q.ea;
-		rel_we_comb        = d2_valid_q ? d2_op_q.we     : d1_op_q.we;
-		rel_cop_comb       = d2_valid_q ? d2_op_q.cop    : d1_op_q.cop;
-		rel_resv_comb      = d2_valid_q ? d2_op_q.resv   : d1_op_q.resv;
-		rel_ext_comb       = d2_valid_q ? d2_op_q.is_ext : d1_op_q.is_ext;
+		rel_ea_comb        = d2_valid_q ? d2_op_q.ea     : d1a_op_q.ea;
+		rel_we_comb        = d2_valid_q ? d2_op_q.we     : d1a_op_q.we;
+		rel_cop_comb       = d2_valid_q ? d2_op_q.cop    : d1a_op_q.cop;
+		rel_resv_comb      = d2_valid_q ? d2_op_q.resv   : d1a_op_q.resv;
+		rel_ext_comb       = d2_valid_q ? d2_op_q.is_ext : d1a_op_q.is_ext;
 		wb_keep_clean_comb = ((fsm_owner_q == 2'd0) & (d2_op_q.cop == COP_STORE)) |
 		                     ((fsm_owner_q == 2'd2) & ~fsm_snoop_we_q);
 		ptw_dw_comb        = fsm_lat_data_q[fsm_tag_hit_way];
@@ -1078,8 +1199,8 @@ module ppc604_dcache_vipt (
 		icbi_req   = 1'b0;
 		icbi_addr  = {d2_rpn_q, d2_ea_munged_lo_q[11:5]};
 		snoop_ack  = 1'b0;
-		ptw_ack    = 1'b0;
-		ptw_rdata  = 32'd0;
+		ptw_ack    = fsm_ptw_ack_q;
+		ptw_rdata  = fsm_ptw_rdata_q;
 
 		unique case (1'b1)
 			state[B_SWEEP]: begin
@@ -1181,8 +1302,6 @@ module ppc604_dcache_vipt (
 				tag_wdata                      = fsm_wr_tag_data_q;
 				way_byte_we[fsm_wr_data_way_q] = fsm_wr_byte_we_q;
 				snoop_ack                      = fsm_snoop_ack_q;
-				ptw_ack                        = fsm_ptw_ack_q;
-				ptw_rdata                      = fsm_ptw_rdata_q;
 			end
 
 			state[B_ICBI_REQ]: begin
@@ -1193,16 +1312,9 @@ module ppc604_dcache_vipt (
 			state[B_SNOOP_RES]: begin
 				if (~hid0_dce) begin
 					snoop_ack = 1'b1;
-				end else if (~(fsm_tag_any_hit & fsm_lat_tag_q[fsm_tag_hit_way].dirty) &
+				end else if (~(fsm_tag_any_hit & fsm_tag_hit_dirty) &
 				             ~(fsm_tag_any_hit & fsm_snoop_we_q) & ~fsm_snoop_set2_q) begin
 					snoop_ack = 1'b1;
-				end
-			end
-
-			state[B_PTW_RES]: begin
-				if (hid0_dce & fsm_tag_any_hit & ~ptw_we) begin
-					ptw_rdata = ptw_addr[2] ? ptw_dw_comb[31:0] : ptw_dw_comb[63:32];
-					ptw_ack   = 1'b1;
 				end
 			end
 
@@ -1213,10 +1325,6 @@ module ppc604_dcache_vipt (
 				mem_addr  = ptw_addr;
 				mem_be    = ptw_be;
 				mem_wdata = {224'd0, ptw_wdata};
-				if (mem_ack) begin
-					ptw_ack   = 1'b1;
-					ptw_rdata = mem_rdata[31:0];
-				end
 			end
 
 			default: begin
@@ -1235,86 +1343,214 @@ module ppc604_dcache_vipt (
 	// =========================================================================
 	// Sequential Control: Pipeline Advancement, Store Buffer & Cache FSM
 	// =========================================================================
-	// Replicate way-data & Store-Buffer data LAB clock-enables (cuts 256-FF / 111-FF cross-chip fanout to 32 FFs!)
-	(* keep = 1 *) wire [WAYS-1:0] d1_step_way_en;
+	// Replicate D1A->D1B, D1B->D2 & Store-Buffer LAB clock-enables (cuts 256-FF / 160-FF fanout to <= 64 FFs!)
 	(* keep = 1 *) wire [3:0]      sb_push_en_lo;
 	(* keep = 1 *) wire [3:0]      sb_push_en_hi;
-	(* keep = 1 *) wire [3:0]      d1_ex_cap_en;
+	(* keep = 1 *) wire [3:0]      d1a_op_we_bank;
+	wire d1a_we_fast_c    = (state[B_D1_RELAUNCH] & d2_valid_q) |
+	                        (state[B_IDLE] & (d1b_do_relaunch | ~d1a_valid_q | (~wb_flush & ~d1a_stale_q & ~d1b_valid_q)));
+	wire d1a_we_d2_gate_c = state[B_IDLE] & ~wb_flush & ~d1a_stale_q & ~d1b_stale_q;
+	wire d1a_sel_d2_c     = d2_valid_q & (state[B_D1_RELAUNCH] | (state[B_IDLE] & d2_p2_cand_q));
 	generate
 		for (gw = 0; gw < WAYS; gw++) begin : g_step_en
-			assign d1_step_way_en[gw] = ~reset & ~wb_flush & state[B_IDLE] &
-			                            ~d2_step_pass2 & ~d2_blocking &
-			                            d1_valid_q & ~d1_stale_q;
 			assign sb_push_en_lo[gw]  = ~reset & ~wb_flush & d2_store_push_ok &
 			                            ((2'(gw) == sb_tail) | (d2_pass2_q & (2'(gw) == 2'(sb_tail + 2'd1))));
 			assign sb_push_en_hi[gw]  = ~reset & ~wb_flush & d2_store_push_ok &
 			                            ((2'(gw) == sb_tail) | (d2_pass2_q & (2'(gw) == 2'(sb_tail + 2'd1))));
-			assign d1_ex_cap_en[gw]   = state[B_IDLE] & ~d2_step_pass2 & ~d1_saved_v_q &
-			                            (~d1_valid_q | (~d2_blocking & ~d1_stale_q));
+			assign d1a_op_we_bank[gw] = d1a_we_fast_c | (state[B_IDLE] & d2_step_pass2) |
+			                            (d1a_we_d2_gate_c & (~d2_valid_q | d2_retiring));
 		end
 	endgenerate
 
-	// Reset-free D1->D2 way-data, D1 payload, Store-Buffer data, Pass-0 load, & FSM write-data registers!
+	// Reset-free D1A->D1B (M10K + MMU + payload), D1B->D2 hit-DW, Store-Buffer data, Pass-0 load, & FSM write-data!
 	always_ff @(posedge clk) begin
-		for (int w = 0; w < WAYS; w++) begin
-			if (d1_step_way_en[w])
-				d2_way_data_q[w] <= way_rdata_raw[w];
+		if (d1a_step_to_d1b) begin
+			for (int w = 0; w < WAYS; w++) begin
+				d1b_way_data_q[w]  <= way_rdata_raw[w];
+				d1b_tag_valid_q[w] <= tag_ram_q[w].valid;
+				d1b_tag_rpn_q[w]   <= tag_ram_q[w].rpn;
+			end
+			d1b_plru_q        <= d1a_plru_val;
+			d1b_mmu_valid_q   <= mmu_d1_valid;
+			d1b_mmu_hit_q     <= mmu_d1_hit;
+			d1b_mmu_miss_q    <= mmu_d1_miss;
+			d1b_mmu_rpn_q     <= mmu_d1_rpn;
+			d1b_mmu_wimg_q    <= mmu_d1_wimg[3:2];
+			d1b_mmu_dsi_q     <= mmu_d1_dsi_fault;
+			d1b_mmu_align_q   <= mmu_d1_align_fault;
+			d1b_mmu_dsisr_q   <= mmu_d1_dsisr;
+			d1b_op_q          <= d1a_op_q;
+			d1b_ea_munged_q   <= d1a_ea_munged;
+			d1b_cam_ea_lo_q   <= d1a_ea_munged[11:3];
+			d1b_align_pre_q   <= d1a_align_pre;
+			d1b_align_dsisr_q <= d1a_align_dsisr_c;
+			d1b_dabr_hit_q    <= d1a_dabr_hit;
+			d1b_cross_dw_q    <= d1a_cross_dw;
+			d1b_next_dw_ea_q  <= d1a_op_q.ea[31:3] + 29'd1;
+			d1b_st_fmt64_q    <= d1a_st_fmt64_c;
+			for (int k = 0; k < 8; k++)
+				d1b_bsel_idx_q[k] <= d1a_bsel_idx_c[k];
+			d1b_bsel_p0_q     <= d1a_bsel_p0_c;
+			d1b_bsel_en_q     <= d1a_bsel_en_c;
+			d1b_bsel_sext_q   <= d1a_bsel_sext_c;
 		end
+		if (d1b_step_to_d2) begin
+			for (int w = 0; w < WAYS; w++) begin
+				d2_way_data_q[w]  <= d1b_way_data_q[w];
+				d2_way_lfs_p_q[w] <= lfs_word_pred(d1b_orig_off_q[2] ? d1b_way_data_q[w][30:0] : d1b_way_data_q[w][62:32]);
+			end
+			d2_dp_way_idx_q <= d1b_hit_way_idx;
+			d2_sb_wimg_q    <= d1b_mmu_wimg_q;
+			d2_cam_pa_dw_q  <= {d1b_mmu_rpn_q, d1b_ea_munged_q[11:3]};
+			d2_resv_match_q <= d2_lwarx_retire_c
+			                   ? ({d2_rpn_q, d2_ea_munged_lo_q[11:5]} == {d1b_mmu_rpn_q, d1b_ea_munged_q[11:5]})
+			                   : (resv_pa_q == {d1b_mmu_rpn_q, d1b_ea_munged_q[11:5]});
+			d2_op_q         <= d1b_op_q;
+		end
+
 		for (int i = 0; i < 4; i++) begin
 			if (sb_push_en_lo[i]) begin
 				sb_data_q[i][31:0] <= ((2'(i) == sb_tail) & d2_pass2_q) ? p0_st_data_q[31:0] : d2_st_dw_data[31:0];
-			end else if (sb_do_coal_c & (2'(i) == sb_prev_cptr_q)) begin
+			end else if (~reset & coal_at_slot_c[2'(i + 2'd1)]) begin
 				for (int b = 0; b < 4; b++) begin
-					if (sb[sb_commit_ptr].be[b])
-						sb_data_q[i][8*b +: 8] <= sb_data_q[sb_commit_ptr][8*b +: 8];
+					if (sb[2'(i + 2'd1)].be[b])
+						sb_data_q[i][8*b +: 8] <= sb_data_q[2'(i + 2'd1)][8*b +: 8];
 				end
 			end
 			if (sb_push_en_hi[i]) begin
 				sb_data_q[i][63:32] <= ((2'(i) == sb_tail) & d2_pass2_q) ? p0_st_data_q[63:32] : d2_st_dw_data[63:32];
-			end else if (sb_do_coal_c & (2'(i) == sb_prev_cptr_q)) begin
+			end else if (~reset & coal_at_slot_c[2'(i + 2'd1)]) begin
 				for (int b = 4; b < 8; b++) begin
-					if (sb[sb_commit_ptr].be[b])
-						sb_data_q[i][8*b +: 8] <= sb_data_q[sb_commit_ptr][8*b +: 8];
+					if (sb[2'(i + 2'd1)].be[b])
+						sb_data_q[i][8*b +: 8] <= sb_data_q[2'(i + 2'd1)][8*b +: 8];
 				end
 			end
 		end
 
-		// D1 payload registers (decoupled from urgent_bg / sb_way_valid_q; qualified by d1_valid_q!)
-		if ((state[B_D1_RELAUNCH] & d2_valid_q) | (state[B_IDLE] & d2_step_pass2)) begin
-			d1_op_q    <= d2_op_q;
-			if (state[B_IDLE])
-				d1_op_q.ea <= pass2_ea;
-		end else if (d1_restore_saved) begin
-			d1_op_q <= d1_saved_op_q;
-		end else begin
-			if (d1_ex_cap_en[0]) begin
-				d1_op_q.ea        <= ex_ea;
-				d1_op_q.we        <= ex_we;
-				d1_op_q.rd        <= ex_rd;
-				d1_op_q.cop       <= ex_cop;
-				d1_op_q.size      <= ex_size;
-				d1_op_q.sext      <= ex_sext;
-				d1_op_q.brev      <= ex_brev;
-				d1_op_q.ljust     <= ex_ljust;
-				d1_op_q.str_bytes <= ex_str_bytes;
-				d1_op_q.is_fp     <= ex_is_fp;
-				d1_op_q.is_fsgl   <= ex_is_fsgl;
-				d1_op_q.wconv_pre <= ex_wconv_pre;
-				d1_op_q.is_multi  <= ex_is_multi;
-				d1_op_q.is_ext    <= ex_is_ext;
-				d1_op_q.resv      <= ex_resv;
+		// D1A payload & set/offset registers (4 replicated 40-FF clock enables + 1-LUT4 d1a_sel_d2_c data mux!)
+		if (d1a_op_we_bank[0]) begin
+			if (d1a_sel_d2_c) begin
+				if (state[B_IDLE]) begin
+					d1a_op_q.ea   <= pass2_ea;
+					d1a_set_idx_q <= calc_set_idx(mode_604e, pass2_ea[12], pass2_ea[11:5]);
+				end else begin
+					d1a_op_q.ea   <= d2_op_q.ea;
+					d1a_set_idx_q <= calc_set_idx(mode_604e, d2_op_q.ea[12], d2_op_q.ea[11:5]);
+				end
+				d1a_orig_off_q <= d2_orig_off_q;
+			end else if (d1b_do_relaunch) begin
+				d1a_op_q.ea    <= d1b_op_q.ea;
+				d1a_set_idx_q  <= d1b_set_idx_q;
+				d1a_orig_off_q <= d1b_orig_off_q;
+			end else if (d1_restore_saved) begin
+				d1a_op_q.ea    <= saved_op_q[0].ea;
+				d1a_set_idx_q  <= calc_set_idx(mode_604e, saved_op_q[0].ea[12], saved_op_q[0].ea[11:5]);
+				d1a_orig_off_q <= saved_op_q[0].ea[2:0] ^ le_xor_of(msr_le, saved_op_q[0].cop, saved_op_q[0].size);
+			end else begin
+				d1a_op_q.ea    <= ex_ea;
+				d1a_set_idx_q  <= calc_set_idx(mode_604e, ex_ea[12], ex_ea[11:5]);
+				d1a_orig_off_q <= ex_ea[2:0] ^ le_xor_of(msr_le, ex_cop, ex_size);
 			end
-			if (d1_ex_cap_en[1])
-				d1_op_q.insn        <= ex_insn;
-			if (d1_ex_cap_en[2])
-				d1_op_q.wdata[31:0] <= ex_wdata[31:0];
-			if (d1_ex_cap_en[3])
-				d1_op_q.wdata[63:32]<= ex_wdata[63:32];
+		end
+		if (d1a_op_we_bank[1]) begin
+			if (d1a_sel_d2_c) begin
+				d1a_op_q.insn      <= d2_op_q.insn;
+				d1a_op_q.we        <= d2_op_q.we;
+				d1a_op_q.rd        <= d2_op_q.rd;
+				d1a_op_q.cop       <= d2_op_q.cop;
+				d1a_op_q.size      <= d2_op_q.size;
+				d1a_op_q.sext      <= d2_op_q.sext;
+				d1a_op_q.brev      <= d2_op_q.brev;
+				d1a_op_q.ljust     <= d2_op_q.ljust;
+				d1a_op_q.str_bytes <= d2_op_q.str_bytes;
+				d1a_op_q.is_fp     <= d2_op_q.is_fp;
+				d1a_op_q.is_fsgl   <= d2_op_q.is_fsgl;
+				d1a_op_q.wconv_pre <= d2_op_q.wconv_pre;
+				d1a_op_q.is_multi  <= d2_op_q.is_multi;
+				d1a_op_q.is_ext    <= d2_op_q.is_ext;
+				d1a_op_q.resv      <= d2_op_q.resv;
+			end else if (d1b_do_relaunch) begin
+				d1a_op_q.insn      <= d1b_op_q.insn;
+				d1a_op_q.we        <= d1b_op_q.we;
+				d1a_op_q.rd        <= d1b_op_q.rd;
+				d1a_op_q.cop       <= d1b_op_q.cop;
+				d1a_op_q.size      <= d1b_op_q.size;
+				d1a_op_q.sext      <= d1b_op_q.sext;
+				d1a_op_q.brev      <= d1b_op_q.brev;
+				d1a_op_q.ljust     <= d1b_op_q.ljust;
+				d1a_op_q.str_bytes <= d1b_op_q.str_bytes;
+				d1a_op_q.is_fp     <= d1b_op_q.is_fp;
+				d1a_op_q.is_fsgl   <= d1b_op_q.is_fsgl;
+				d1a_op_q.wconv_pre <= d1b_op_q.wconv_pre;
+				d1a_op_q.is_multi  <= d1b_op_q.is_multi;
+				d1a_op_q.is_ext    <= d1b_op_q.is_ext;
+				d1a_op_q.resv      <= d1b_op_q.resv;
+			end else if (d1_restore_saved) begin
+				d1a_op_q.insn      <= saved_op_q[0].insn;
+				d1a_op_q.we        <= saved_op_q[0].we;
+				d1a_op_q.rd        <= saved_op_q[0].rd;
+				d1a_op_q.cop       <= saved_op_q[0].cop;
+				d1a_op_q.size      <= saved_op_q[0].size;
+				d1a_op_q.sext      <= saved_op_q[0].sext;
+				d1a_op_q.brev      <= saved_op_q[0].brev;
+				d1a_op_q.ljust     <= saved_op_q[0].ljust;
+				d1a_op_q.str_bytes <= saved_op_q[0].str_bytes;
+				d1a_op_q.is_fp     <= saved_op_q[0].is_fp;
+				d1a_op_q.is_fsgl   <= saved_op_q[0].is_fsgl;
+				d1a_op_q.wconv_pre <= saved_op_q[0].wconv_pre;
+				d1a_op_q.is_multi  <= saved_op_q[0].is_multi;
+				d1a_op_q.is_ext    <= saved_op_q[0].is_ext;
+				d1a_op_q.resv      <= saved_op_q[0].resv;
+			end else begin
+				d1a_op_q.insn      <= ex_insn;
+				d1a_op_q.we        <= ex_we;
+				d1a_op_q.rd        <= ex_rd;
+				d1a_op_q.cop       <= ex_cop;
+				d1a_op_q.size      <= ex_size;
+				d1a_op_q.sext      <= ex_sext;
+				d1a_op_q.brev      <= ex_brev;
+				d1a_op_q.ljust     <= ex_ljust;
+				d1a_op_q.str_bytes <= ex_str_bytes;
+				d1a_op_q.is_fp     <= ex_is_fp;
+				d1a_op_q.is_fsgl   <= ex_is_fsgl;
+				d1a_op_q.wconv_pre <= ex_wconv_pre;
+				d1a_op_q.is_multi  <= ex_is_multi;
+				d1a_op_q.is_ext    <= ex_is_ext;
+				d1a_op_q.resv      <= ex_resv;
+			end
+		end
+		if (d1a_op_we_bank[2]) begin
+			d1a_op_q.wdata[31:0] <= d1a_sel_d2_c      ? d2_op_q.wdata[31:0]      :
+			                        d1b_do_relaunch   ? d1b_op_q.wdata[31:0]     :
+			                        d1_restore_saved  ? saved_op_q[0].wdata[31:0]:
+			                                            ex_wdata[31:0];
+		end
+		if (d1a_op_we_bank[3]) begin
+			d1a_op_q.wdata[63:32] <= d1a_sel_d2_c      ? d2_op_q.wdata[63:32]      :
+			                         d1b_do_relaunch   ? d1b_op_q.wdata[63:32]     :
+			                         d1_restore_saved  ? saved_op_q[0].wdata[63:32]:
+			                                             ex_wdata[63:32];
 		end
 
-		if (state[B_IDLE] & d2_valid_q & d2_p2_cand_q)
-			d2_pass0_dw_q <= d2_merged_dw;
-		if (state[B_D1_RELAUNCH] & d1_pass2_q & ~d2_valid_q) begin
+		if (~wb_flush) begin
+			if (((state[B_IDLE] & d2_step_pass2) | (state[B_D1_RELAUNCH] & d2_valid_q)) & (d1b_valid_q | d1a_valid_q)) begin
+				saved_op_q[0] <= d1b_valid_q ? d1b_op_q : d1a_op_q;
+				if (d1b_valid_q & d1a_valid_q)
+					saved_op_q[1] <= d1a_op_q;
+			end else if (d1b_do_relaunch & d1a_valid_q) begin
+				saved_op_q[0] <= d1a_op_q;
+			end else if (d1_restore_saved) begin
+				saved_op_q[0] <= saved_op_q[1];
+			end
+		end
+
+		if (state[B_IDLE] & d2_valid_q & d2_p2_cand_q) begin
+			d2_pass0_dw_q  <= d2_merged_dw;
+			p0_cam_pa_dw_q <= d2_cam_pa_dw_q;
+		end
+		if (d2_lwarx_retire_c)
+			resv_pa_q <= {d2_rpn_q, d2_ea_munged_lo_q[11:5]};
+		if (state[B_D1_RELAUNCH] & d1a_pass2_q & ~d2_valid_q) begin
 			for (int k = 0; k < 8; k++) begin
 				d2_pass0_rot_q[8*k +: 8] <= d2_bsel_en_q[k]
 				                            ? d2_pass0_dw_q[8*d2_bsel_idx_q[k] +: 8]
@@ -1343,7 +1579,9 @@ module ppc604_dcache_vipt (
 			fsm_d2_vic_way_q    <= 2'd0;
 			fsm_d2_vic_dirty_q  <= 1'b0;
 			fsm_d2_vic_rpn_q    <= 20'd0;
-			fsm_lat_hit_q       <= 4'b0000;
+			fsm_lat_any_hit_q   <= 1'b0;
+			fsm_lat_hit_way_q   <= 2'd0;
+			fsm_lat_hit_dirty_q <= 1'b0;
 			for (int w = 0; w < WAYS; w++) begin
 				fsm_lat_tag_q[w]  <= '0;
 				fsm_lat_data_q[w] <= 64'd0;
@@ -1351,13 +1589,15 @@ module ppc604_dcache_vipt (
 			fsm_lat_plru_q      <= 3'd0;
 			sweep_idx_q         <= 8'd0;
 			dcfi_pend_q         <= 1'b0;
-			d1_valid_q          <= 1'b0;
-			d1_stale_q          <= 1'b0;
-			d1_pass2_q          <= 1'b0;
-			d1_set_idx_q        <= 8'd0;
-			d1_orig_off_q       <= 3'd0;
-			d1_saved_v_q        <= 1'b0;
-			d1_saved_op_q       <= '0;
+			d1a_valid_q         <= 1'b0;
+			d1a_stale_q         <= 1'b0;
+			d1a_pass2_q         <= 1'b0;
+			d1b_valid_q         <= 1'b0;
+			d1b_stale_q         <= 1'b0;
+			d1b_pass2_q         <= 1'b0;
+			d1b_set_idx_q       <= 8'd0;
+			d1b_orig_off_q      <= 3'd0;
+			saved_cnt_q         <= 2'd0;
 			wb_rd_capt_q        <= 1'b0;
 			wb_capt_idx_q       <= 2'd0;
 			wb_rd_done_q        <= 1'b0;
@@ -1370,7 +1610,6 @@ module ppc604_dcache_vipt (
 			fsm_ptw_rdata_q     <= 32'd0;
 			fsm_sb_pop_q        <= 1'b0;
 			d2_valid_q          <= 1'b0;
-			d2_op_q             <= '0;
 			d2_pass2_q          <= 1'b0;
 			d2_set_idx_q        <= 8'd0;
 			d2_orig_off_q       <= 3'd0;
@@ -1382,19 +1621,22 @@ module ppc604_dcache_vipt (
 			d2_sb_pa_hit_q      <= 4'b0000;
 			for (int b = 0; b < 8; b++)
 				d2_sb_byte_hit_q[b] <= 4'b0000;
-			d2_resv_match_q     <= 1'b0;
 			d2_is_stwcx_q       <= 1'b0;
 			d2_is_lwarx_q       <= 1'b0;
 			d2_non_spec_q       <= 1'b0;
 			d2_is_word_q        <= 1'b0;
 			d2_is_hint_q        <= 1'b0;
+			d2_is_icbi_q        <= 1'b0;
 			d2_fast_imm_q       <= 1'b0;
 			d2_fast_ld_q        <= 1'b0;
 			d2_fast_st_q        <= 1'b0;
 			d2_fast_cop_q       <= 1'b0;
+			d2_fsm_mmu_q        <= 1'b0;
+			d2_fsm_word_q       <= 1'b0;
+			d2_fsm_cop_q        <= 1'b0;
+			d2_fsm_icbi_q       <= 1'b0;
+			d2_fsm_zero_q       <= 1'b0;
 			d2_p2_cand_q        <= 1'b0;
-			d2_mmu_pend_q       <= 1'b0;
-			d2_word_act_q       <= 1'b0;
 			d2_data_stale_q     <= 1'b0;
 			d2_way_hit_q        <= 4'b0000;
 			d2_any_way_hit_q    <= 1'b0;
@@ -1415,8 +1657,6 @@ module ppc604_dcache_vipt (
 			d2_cross_dw_q       <= 1'b0;
 			d2_resolved_q       <= 1'b0;
 			d2_resolved_dw_q    <= 64'd0;
-			d2_resolved_way_q   <= 2'd0;
-			d2_resolved_hit_q   <= 1'b0;
 			p0_st_pa_dw_q       <= 29'd0;
 			p0_st_set_q         <= 8'd0;
 			p0_st_way_q         <= 2'd0;
@@ -1432,14 +1672,11 @@ module ppc604_dcache_vipt (
 			sb_head             <= 2'd0;
 			sb_head_cam_q       <= 2'd0;
 			sb_commit_ptr       <= 2'd0;
-			sb_prev_cptr_q      <= 2'd3;
-			sb_next_cptr_q      <= 2'd1;
 			sb_tail             <= 2'd0;
 			sb_count            <= 3'd0;
 			sb_comm_cnt_q       <= 3'd0;
 			sb_has_comm_q       <= 1'b0;
 			resv_valid_q        <= 1'b0;
-			resv_pa_q           <= 27'd0;
 			pf_pend_q           <= 1'b0;
 			pf_rpn_q            <= 20'd0;
 			pf_set_q            <= 8'd0;
@@ -1454,6 +1691,7 @@ module ppc604_dcache_vipt (
 			fsm_snoop_set2_q    <= 1'b0;
 			fsm_snoop_we_q      <= 1'b0;
 			fsm_unc_lo_q        <= 1'b0;
+			fsm_unc_no_lo_q     <= 1'b0;
 			fsm_unc_hi_q        <= 32'd0;
 			fsm_sb_dw_q         <= 2'd0;
 			fsm_sb_be_q         <= 8'd0;
@@ -1465,6 +1703,21 @@ module ppc604_dcache_vipt (
 			if (hid0_dcfi)
 				dcfi_pend_q <= 1'b1;
 
+			// Single-LUT6 final register for d2_resolved_q
+			d2_resolved_q <= ~wb_flush & (state[B_IDLE]
+			                 ? (d2_valid_q & d2_resolved_q & ~d2_leaving_idle_c)
+			                 : fsm_resolved_nxt_c);
+
+			// Standalone 2-LUT6 beat counter (severs all 10 FSM lookup/dispatch cones from 5 dispersed fsm_beat_q replicas!)
+			if (state[B_WB_RD]) begin
+				if (~wb_rd_done_q & (fsm_beat_q != 2'd3))
+					fsm_beat_q <= fsm_beat_q + 2'd1;
+			end else if (state[B_FILL_WR] | state[B_ZERO_WR]) begin
+				fsm_beat_q <= fsm_beat_q + 2'd1;
+			end else begin
+				fsm_beat_q <= 2'd0;
+			end
+
 			// -----------------------------------------------------------------
 			// Store Buffer Commit, Coalescing, Speculative Flush & Drain Accounting
 			// -----------------------------------------------------------------
@@ -1472,11 +1725,12 @@ module ppc604_dcache_vipt (
 				automatic logic        do_pop;
 				automatic logic        do_push_any;
 				automatic logic        do_coalesce;
-				automatic logic [1:0]  prev_idx;
 				automatic logic [1:0]  next_head, next_tail, next_cptr;
 				automatic logic [2:0]  next_cnt, next_ccnt;
 				automatic logic [2:0]  kept_cnt;
+				automatic logic [3:0]  kept_vec;
 				automatic logic        is_kept;
+				automatic logic        will_commit;
 				automatic logic        slot_t0, slot_t1, use_p0, slot_push;
 
 				do_pop = (state[B_FILL_WR] & (fsm_beat_q == 2'd3) & (fsm_owner_q == 2'd1)) |
@@ -1510,36 +1764,35 @@ module ppc604_dcache_vipt (
 					next_ccnt                 = next_ccnt - 3'd1;
 				end
 
-				// WB commit: uses pre-registered sb_prev_cptr_q / sb_next_cptr_q (zero Add21 LUTs!)
-				prev_idx    = sb_prev_cptr_q;
-				do_coalesce = 1'b0;
-				if (wb_store_commit & sb[sb_commit_ptr].valid & ~sb[sb_commit_ptr].committed) begin
-					if (state[B_IDLE] & ~(d2_valid_q & d2_op_q.we) &
-					    ~sb[sb_commit_ptr].pair_cont & sb_coal_prev_q[sb_commit_ptr] &
-					    sb[prev_idx].valid & sb[prev_idx].committed &
-					    (sb_tail == sb_next_cptr_q)) begin
-						// Coalesce into prev_idx and reclaim sb_commit_ptr slot! (sb_data_q updated in reset-free block)
-						do_coalesce = 1'b1;
-						sb[prev_idx].be <= sb[prev_idx].be | sb[sb_commit_ptr].be;
-						for (int b = 0; b < 8; b++) begin
-							d2_sb_byte_hit_q[b][prev_idx]      <= d2_sb_byte_hit_q[b][prev_idx] | d2_sb_byte_hit_q[b][sb_commit_ptr];
-							d2_sb_byte_hit_q[b][sb_commit_ptr] <= 1'b0;
+				// WB commit: uses per-slot constant-neighbor coal_at_slot_c (zero dynamic 4:1 muxes, flat do_coalesce!)
+				do_coalesce = |coal_at_slot_c;
+				will_commit = ~do_coalesce & wb_store_commit & sb[sb_commit_ptr].valid & ~sb[sb_commit_ptr].committed;
+				kept_vec    = 4'b0000;
+				if (do_coalesce) begin
+					// Coalesce into constant neighbor (i-1) and reclaim slot i! (sb_data_q updated in reset-free block)
+					for (int i = 0; i < 4; i++) begin
+						if (coal_at_slot_c[i]) begin
+							sb[2'(i - 2'd1)].be <= sb[2'(i - 2'd1)].be | sb[i].be;
+							for (int b = 0; b < 8; b++) begin
+								d2_sb_byte_hit_q[b][2'(i - 2'd1)] <= d2_sb_byte_hit_q[b][2'(i - 2'd1)] | d2_sb_byte_hit_q[b][i];
+								d2_sb_byte_hit_q[b][i]            <= 1'b0;
+							end
+							sb[i].valid       <= 1'b0;
+							sb[i].committed   <= 1'b0;
+							d2_sb_pa_hit_q[i] <= 1'b0;
 						end
-						sb[sb_commit_ptr].valid       <= 1'b0;
-						sb[sb_commit_ptr].committed   <= 1'b0;
-						d2_sb_pa_hit_q[sb_commit_ptr] <= 1'b0;
-						next_tail                      = sb_commit_ptr;
-						next_cnt                       = next_cnt - 3'd1;
+					end
+					next_tail = sb_commit_ptr;
+					next_cnt  = next_cnt - 3'd1;
+				end else if (wb_store_commit & sb[sb_commit_ptr].valid & ~sb[sb_commit_ptr].committed) begin
+					sb[sb_commit_ptr].committed <= 1'b1;
+					if (sb[sb_commit_ptr].pair_cont) begin
+						sb[2'(sb_commit_ptr + 2'd1)].committed <= 1'b1;
+						next_cptr                               = sb_commit_ptr + 2'd2;
+						next_ccnt                               = next_ccnt + 3'd2;
 					end else begin
-						sb[sb_commit_ptr].committed <= 1'b1;
-						if (sb[sb_commit_ptr].pair_cont) begin
-							sb[2'(sb_commit_ptr + 2'd1)].committed <= 1'b1;
-							next_cptr                               = sb_commit_ptr + 2'd2;
-							next_ccnt                               = next_ccnt + 3'd2;
-						end else begin
-							next_cptr             = sb_commit_ptr + 2'd1;
-							next_ccnt             = next_ccnt + 3'd1;
-						end
+						next_cptr             = sb_commit_ptr + 2'd1;
+						next_ccnt             = next_ccnt + 3'd1;
 					end
 				end
 
@@ -1550,11 +1803,11 @@ module ppc604_dcache_vipt (
 					use_p0    = slot_t0 & d2_pass2_q;
 					slot_push = ~wb_flush & do_push_any & (slot_t0 | (d2_pass2_q & slot_t1));
 					if (slot_push) begin
-						sb_way_valid_q[i] <= (use_p0 ? p0_st_way_v_q : (d2_eff_hit & hid0_dce & ~d2_is_ci)) &
-						                     ~(snoop_req & snoop_we &
-						                       ((use_p0 ? p0_st_pa_dw_q[28:2] : d2_pa_dw[28:2]) == snoop_addr));
-						sb_coal_prev_q[i] <= ~d2_pass2_q & ~(d2_is_unc | d2_is_wt) &
-						                     d2_eff_hit & hid0_dce & ~d2_is_ci &
+						sb_way_valid_q[i] <= use_p0 ? (p0_st_way_v_q & ~snoop_hit_p0_c)
+						                            : (d2_eff_hit & hid0_dce & ~d2_sb_wimg_q[2] & ~snoop_hit_d2_c);
+						sb_coal_prev_q[i] <= ~d2_pass2_q & ~d2_sb_wimg_q[3] & ~d2_sb_wimg_q[2] &
+						                     hid0_dce & ~(hid0_dlock & ~d2_eff_hit) &
+						                     d2_eff_hit &
 						                     ~(snoop_req & snoop_we) &
 						                     d2_sb_pa_hit_q[2'(i - 2'd1)] &
 						                     sb_way_valid_q[2'(i - 2'd1)] &
@@ -1582,6 +1835,7 @@ module ppc604_dcache_vipt (
 						           (wb_store_commit & ~do_coalesce &
 						            ((2'(i) == sb_commit_ptr) |
 						             (sb[sb_commit_ptr].pair_cont & (2'(i) == (sb_commit_ptr + 2'd1))))));
+						kept_vec[i] = is_kept;
 						if (~is_kept) begin
 							sb[i].valid     <= 1'b0;
 							sb[i].committed <= 1'b0;
@@ -1603,7 +1857,8 @@ module ppc604_dcache_vipt (
 							sb[i].valid     <= 1'b1;
 							sb[i].committed <= 1'b0;
 							sb[i].pair_cont <= use_p0;
-							sb[i].is_unc    <= use_p0 ? (p0_st_ci_q | p0_st_wt_q | ~hid0_dce) : (d2_is_unc | d2_is_wt);
+							sb[i].is_unc    <= use_p0 ? (p0_st_ci_q | p0_st_wt_q | ~hid0_dce)
+							                          : (d2_sb_wimg_q[2] | d2_sb_wimg_q[3] | ~hid0_dce | (hid0_dlock & ~d2_eff_hit));
 							sb[i].pa_dw     <= use_p0 ? p0_st_pa_dw_q : d2_pa_dw;
 							sb[i].set_idx   <= use_p0 ? p0_st_set_q   : d2_set_idx_q;
 							sb[i].way       <= use_p0 ? p0_st_way_q   : d2_eff_way;
@@ -1620,22 +1875,22 @@ module ppc604_dcache_vipt (
 				sb_head_cam_q  <= next_head;
 				sb_tail        <= next_tail;
 				sb_commit_ptr  <= next_cptr;
-				sb_prev_cptr_q <= next_cptr - 2'd1;
-				sb_next_cptr_q <= next_cptr + 2'd1;
 				sb_count       <= next_cnt;
 				sb_comm_cnt_q  <= next_ccnt;
-				sb_has_comm_q  <= (next_ccnt != 3'd0);
+				sb_has_comm_q  <= wb_flush
+				                  ? (|kept_vec)
+				                  : (will_commit | (do_pop ? (sb_comm_cnt_q[2] | sb_comm_cnt_q[1]) : sb_has_comm_q));
 			end
 
 			// lwarx / stwcx. reservation updates at D2 non-speculative retirement & snoop invalidation
 			if (snoop_req & snoop_we & resv_valid_q & (resv_pa_q == snoop_addr))
 				resv_valid_q <= 1'b0;
 
+			if (d2_lwarx_retire_c)
+				resv_valid_q <= ~(snoop_req & snoop_we & ({d2_rpn_q, d2_ea_munged_lo_q[11:5]} == snoop_addr));
+
 			if (d2_retiring & ~d2_exc_valid_q) begin
-				if (d2_is_lwarx) begin
-					resv_valid_q <= ~(snoop_req & snoop_we & ({d2_rpn_q, d2_ea_munged_lo_q[11:5]} == snoop_addr));
-					resv_pa_q    <= {d2_rpn_q, d2_ea_munged_lo_q[11:5]};
-				end else if (d2_is_stwcx) begin
+				if (d2_is_stwcx) begin
 					resv_valid_q <= 1'b0;
 				end
 
@@ -1671,7 +1926,7 @@ module ppc604_dcache_vipt (
 				end
 			end
 			if (state[B_FILL_WR] & (fsm_owner_q != 2'd0) & d2_valid_q & (d2_set_idx_q == fsm_req_set_q)) begin
-				if ((fsm_beat_q == 2'd3) & (fsm_way_q == d2_hit_way_idx_q) & (fsm_rpn_q != d2_rpn_q)) begin
+				if ((fsm_way_q == d2_hit_way_idx_q) & (fsm_rpn_q != d2_rpn_q)) begin
 					d2_way_hit_q[fsm_way_q] <= 1'b0;
 					d2_any_way_hit_q        <= 1'b0;
 				end
@@ -1684,20 +1939,22 @@ module ppc604_dcache_vipt (
 			end
 
 			// -----------------------------------------------------------------
-			// Pipeline Registers: EX -> D1 -> D2
+			// Pipeline Registers: EX -> D1A -> D1B -> D2 & 2-Entry Saved Queue
 			// -----------------------------------------------------------------
 			if (wb_flush) begin
-				d1_valid_q      <= 1'b0;
-				d1_stale_q      <= 1'b0;
-				d1_pass2_q      <= 1'b0;
-				d1_saved_v_q    <= 1'b0;
+				d1a_valid_q     <= 1'b0;
+				d1a_stale_q     <= 1'b0;
+				d1a_pass2_q     <= 1'b0;
+				d1b_valid_q     <= 1'b0;
+				d1b_stale_q     <= 1'b0;
+				d1b_pass2_q     <= 1'b0;
+				saved_cnt_q     <= 2'd0;
 				d2_valid_q      <= 1'b0;
 				d2_pass2_q      <= 1'b0;
-				d2_resolved_q   <= 1'b0;
 				d2_data_stale_q <= 1'b0;
 			end else if (state[B_IDLE]) begin
 				if (d2_step_pass2) begin
-					// Save Pass 0 store results and launch Pass 2 through D1 -> D2 (d2_pass0_dw_q latched in reset-free block!)
+					// Save Pass 0 store results and launch Pass 2 through D1A -> D1B -> D2
 					p0_st_pa_dw_q <= d2_pa_dw;
 					p0_st_set_q   <= d2_set_idx_q;
 					p0_st_way_q   <= d2_eff_way;
@@ -1708,169 +1965,169 @@ module ppc604_dcache_vipt (
 					p0_st_data_q  <= d2_st_dw_data;
 					p0_st_be_q    <= d2_st_dw_be;
 
-					if (d1_valid_q) begin
-						d1_saved_v_q  <= 1'b1;
-						d1_saved_op_q <= d1_op_q;
-					end
-					d1_valid_q      <= 1'b1;
-					d1_stale_q      <= 1'b1;
-					d1_pass2_q      <= 1'b1;
-					d1_set_idx_q    <= calc_set_idx(mode_604e, pass2_ea[12], pass2_ea[11:5]);
-					d1_orig_off_q   <= d2_orig_off_q;
+					if (d1b_valid_q & d1a_valid_q)
+						saved_cnt_q <= 2'd2;
+					else if (d1b_valid_q | d1a_valid_q)
+						saved_cnt_q <= 2'd1;
+					d1b_valid_q     <= 1'b0;
+					d1b_stale_q     <= 1'b0;
+					d1b_pass2_q     <= 1'b0;
+					d1a_valid_q     <= 1'b1;
+					d1a_stale_q     <= 1'b1;
+					d1a_pass2_q     <= 1'b1;
 					d2_valid_q      <= 1'b0;
-					d2_resolved_q   <= 1'b0;
 					d2_data_stale_q <= 1'b0;
 				end else begin
-					// If D1 could not immediately step into D2 on the cycle after its M10K read, mark it stale so S_D1_RELAUNCH refreshes M10Ks
-					if (d1_valid_q & d2_blocking)
-						d1_stale_q <= 1'b1;
-
-					// Normal D1 -> D2 step when D2 is empty or retiring and D1 M10K readout is fresh (do_pop is 0 in S_IDLE!)
-					if (~d2_blocking & d1_valid_q & ~d1_stale_q) begin : d1_to_d2_blk
-						automatic logic [28:0] d1_pa_dw_v;
-						automatic logic        d1_ci_v;
-						automatic logic        ret_push1_v, ret_push2_v, ret_coal_v;
-						automatic logic [1:0]  alloc_t0_v, alloc_t1_v;
+					// Normal D1B -> D2 step when D2 is empty or retiring and D1B M10K/MMU latch is fresh
+					if (d1b_step_to_d2) begin : d1b_to_d2_blk
+						automatic logic [28:0] d1b_pa_dw_v;
+						automatic logic        d1b_ci_v;
 						automatic logic        eq_d2_pa_v, eq_p0_pa_v;
-						automatic logic [3:0]  eq_sb_pa_v;
-						automatic logic        sel_p1_v, sel_p2_0_v, sel_p2_1_v, sel_c_clr_v, sel_c_or_v;
+						automatic logic [3:0]  eq_sb_hi_v, eq_sb_lo_v;
+						automatic logic        slot_is_push_v, slot_use_p0_v, sel_c_clr_v, sel_c_or_v;
+						automatic logic        push_pa_val_v, base_pa_val_v, push_be_val_v, base_be_val_v;
+						automatic logic        cop_act_v, mmu_pend_v, word_act_v;
 
-						d1_pa_dw_v  = {mmu_d1_rpn, d1_ea_munged[11:3]};
-						d1_ci_v     = mmu_d1_wimg[2];
-						eq_d2_pa_v  = ~d1_ci_v & (d2_pa_dw == d1_pa_dw_v);
-						eq_p0_pa_v  = ~d1_ci_v & (p0_st_pa_dw_q == d1_pa_dw_v);
-						for (int i = 0; i < 4; i++)
-							eq_sb_pa_v[i] = sb[i].valid & ~d1_ci_v & (sb[i].pa_dw == d1_pa_dw_v);
-
-						ret_coal_v  = wb_store_commit & ~(d2_valid_q & d2_op_q.we) &
-						              sb[sb_commit_ptr].valid & ~sb[sb_commit_ptr].committed &
-						              ~sb[sb_commit_ptr].pair_cont & sb_coal_prev_q[sb_commit_ptr] &
-						              sb[sb_prev_cptr_q].valid & sb[sb_prev_cptr_q].committed &
-						              (sb_tail == sb_next_cptr_q);
-						alloc_t0_v  = sb_tail;
-						alloc_t1_v  = sb_tail + 2'd1;
-						ret_push1_v = d2_store_push_ok & ~d2_pass2_q;
-						ret_push2_v = d2_store_push_ok &  d2_pass2_q;
+						d1b_pa_dw_v = {d1b_mmu_rpn_q, d1b_cam_ea_lo_q};
+						d1b_ci_v    = d1b_mmu_wimg_q[2];
+						eq_d2_pa_v  = ~d1b_ci_v & (d2_cam_pa_dw_q == d1b_pa_dw_v);
+						eq_p0_pa_v  = ~d1b_ci_v & (p0_cam_pa_dw_q == d1b_pa_dw_v);
+						for (int i = 0; i < 4; i++) begin
+							eq_sb_hi_v[i] = sb[i].valid & (sb[i].pa_dw[28:14] == d1b_pa_dw_v[28:14]);
+							eq_sb_lo_v[i] = ~d1b_ci_v   & (sb[i].pa_dw[13:0]  == d1b_pa_dw_v[13:0]);
+						end
 
 						for (int i = 0; i < 4; i++) begin
-							sel_p1_v    = ret_push1_v & (2'(i) == alloc_t0_v);
-							sel_p2_0_v  = ret_push2_v & (2'(i) == alloc_t0_v);
-							sel_p2_1_v  = ret_push2_v & (2'(i) == alloc_t1_v);
-							sel_c_clr_v = ret_coal_v  & (2'(i) == sb_commit_ptr);
-							sel_c_or_v  = ret_coal_v  & (2'(i) == sb_prev_cptr_q);
+							slot_is_push_v = (2'(i) == sb_tail) | (d2_pass2_q & (2'(i) == 2'(sb_tail + 2'd1)));
+							slot_use_p0_v  = d2_pass2_q & (2'(i) == sb_tail);
+							sel_c_clr_v    = coal_raw_slot_c[i];
+							sel_c_or_v     = coal_raw_slot_c[2'(i + 2'd1)];
 
-							if (sel_p1_v | sel_p2_1_v)
-								d2_sb_pa_hit_q[i] <= eq_d2_pa_v;
-							else if (sel_p2_0_v)
-								d2_sb_pa_hit_q[i] <= eq_p0_pa_v;
-							else if (sel_c_clr_v)
-								d2_sb_pa_hit_q[i] <= 1'b0;
-							else
-								d2_sb_pa_hit_q[i] <= eq_sb_pa_v[i];
+							push_pa_val_v  = slot_use_p0_v ? eq_p0_pa_v : eq_d2_pa_v;
+							base_pa_val_v  = ~sel_c_clr_v & eq_sb_hi_v[i] & eq_sb_lo_v[i];
+							d2_sb_pa_hit_q[i] <= (d2_store_push_idle_c & slot_is_push_v) ? push_pa_val_v : base_pa_val_v;
 
 							for (int b = 0; b < 8; b++) begin
-								if (sel_p1_v | sel_p2_1_v)
-									d2_sb_byte_hit_q[b][i] <= eq_d2_pa_v & d2_st_dw_be[b];
-								else if (sel_p2_0_v)
-									d2_sb_byte_hit_q[b][i] <= eq_p0_pa_v & p0_st_be_q[b];
-								else if (sel_c_clr_v)
-									d2_sb_byte_hit_q[b][i] <= 1'b0;
-								else if (sel_c_or_v)
-									d2_sb_byte_hit_q[b][i] <= eq_sb_pa_v[i] & (sb[i].be[b] | sb[sb_commit_ptr].be[b]);
-								else
-									d2_sb_byte_hit_q[b][i] <= eq_sb_pa_v[i] & sb[i].be[b];
+								push_be_val_v = slot_use_p0_v ? (eq_p0_pa_v & p0_st_be_q[b]) : (eq_d2_pa_v & d2_st_dw_be[b]);
+								base_be_val_v = ~sel_c_clr_v & eq_sb_hi_v[i] & eq_sb_lo_v[i] &
+								                (sel_c_or_v ? (sb[i].be[b] | sb[2'(i + 2'd1)].be[b]) : sb[i].be[b]);
+								d2_sb_byte_hit_q[b][i] <= (d2_store_push_idle_c & slot_is_push_v) ? push_be_val_v : base_be_val_v;
 							end
 						end
 
-						if (d2_retiring & ~d2_exc_valid_q & d2_is_lwarx)
-							d2_resv_match_q <= ({d2_rpn_q, d2_ea_munged_lo_q[11:5]} == {mmu_d1_rpn, d1_ea_munged[11:5]});
-						else if (d2_retiring & ~d2_exc_valid_q & d2_is_stwcx)
-							d2_resv_match_q <= 1'b0;
-						else
-							d2_resv_match_q <= (resv_pa_q == {mmu_d1_rpn, d1_ea_munged[11:5]});
+						cop_act_v  = ~d1b_exc_valid & d1b_mmu_valid_q & ~d1b_mmu_miss_q &
+						             (d1b_op_q.cop != COP_WORD) & (d1b_op_q.cop != COP_DCBT) &
+						             (d1b_op_q.cop != COP_DCBTST);
+						mmu_pend_v = ~d1b_exc_valid &
+						             ~((d1b_op_q.cop == COP_DCBT) | (d1b_op_q.cop == COP_DCBTST)) &
+						             (~d1b_mmu_valid_q | d1b_mmu_miss_q);
+						word_act_v = ~d1b_exc_valid & d1b_mmu_valid_q & ~d1b_mmu_miss_q &
+						             (d1b_op_q.cop == COP_WORD);
 
-						d2_is_stwcx_q <= (d1_op_q.resv == RESV_STORE);
-						d2_is_lwarx_q <= (d1_op_q.resv == RESV_SET);
-						d2_non_spec_q <= ((d1_op_q.cop != COP_WORD) & (d1_op_q.cop != COP_DCBT) & (d1_op_q.cop != COP_DCBTST)) |
-						                 (d1_op_q.resv != RESV_NONE) |
-						                 ((d1_op_q.cop == COP_WORD) & d1_op_q.rd & mmu_d1_wimg[2]);
-						d2_is_word_q  <= (d1_op_q.cop == COP_WORD);
-						d2_is_hint_q  <= (d1_op_q.cop == COP_DCBT) | (d1_op_q.cop == COP_DCBTST);
-						d2_fast_imm_q <= d1_exc_valid | (d1_op_q.cop == COP_DCBT) | (d1_op_q.cop == COP_DCBTST);
-						d2_fast_ld_q  <= ~d1_exc_valid & mmu_d1_valid & ~mmu_d1_miss &
-						                 (d1_op_q.cop == COP_WORD) & d1_op_q.rd &
-						                 ~(d1_cross_dw & ~d1_pass2_q);
-						d2_fast_st_q  <= ~d1_exc_valid & mmu_d1_valid & ~mmu_d1_miss &
-						                 (d1_op_q.cop == COP_WORD) & d1_op_q.we &
-						                 ~(d1_cross_dw & ~d1_pass2_q);
-						d2_fast_cop_q <= ~d1_exc_valid & mmu_d1_valid & ~mmu_d1_miss &
-						                 (d1_op_q.cop != COP_WORD) & (d1_op_q.cop != COP_DCBT) &
-						                 (d1_op_q.cop != COP_DCBTST);
-						d2_p2_cand_q  <= ~d1_exc_valid & mmu_d1_valid & ~mmu_d1_miss &
-						                 (d1_op_q.cop == COP_WORD) & d1_cross_dw & ~d1_pass2_q;
-						d2_mmu_pend_q <= ~d1_exc_valid &
-						                 ~((d1_op_q.cop == COP_DCBT) | (d1_op_q.cop == COP_DCBTST)) &
-						                 (~mmu_d1_valid | mmu_d1_miss);
-						d2_word_act_q <= ~d1_exc_valid & mmu_d1_valid & ~mmu_d1_miss &
-						                 (d1_op_q.cop == COP_WORD);
+						d2_is_stwcx_q <= (d1b_op_q.resv == RESV_STORE);
+						d2_is_lwarx_q <= (d1b_op_q.resv == RESV_SET);
+						d2_non_spec_q <= ((d1b_op_q.cop != COP_WORD) & (d1b_op_q.cop != COP_DCBT) & (d1b_op_q.cop != COP_DCBTST)) |
+						                 (d1b_op_q.resv != RESV_NONE) |
+						                 ((d1b_op_q.cop == COP_WORD) & d1b_op_q.rd & d1b_mmu_wimg_q[2]);
+						d2_is_word_q  <= (d1b_op_q.cop == COP_WORD);
+						d2_is_hint_q  <= (d1b_op_q.cop == COP_DCBT) | (d1b_op_q.cop == COP_DCBTST);
+						d2_is_icbi_q  <= (d1b_op_q.cop == COP_ICBI);
+						d2_fast_imm_q <= d1b_exc_valid | (d1b_op_q.cop == COP_DCBT) | (d1b_op_q.cop == COP_DCBTST);
+						d2_fast_ld_q  <= word_act_v & d1b_op_q.rd & ~(d1b_cross_dw_q & ~d1b_pass2_q);
+						d2_fast_st_q  <= word_act_v & d1b_op_q.we & ~(d1b_cross_dw_q & ~d1b_pass2_q);
+						d2_fast_cop_q <= cop_act_v;
+						d2_fsm_mmu_q  <= mmu_pend_v;
+						d2_fsm_word_q <= word_act_v;
+						d2_fsm_cop_q  <= cop_act_v;
+						d2_fsm_icbi_q <= (d1b_op_q.cop == COP_ICBI);
+						d2_fsm_zero_q <= (d1b_op_q.cop == COP_ZERO);
+						d2_p2_cand_q  <= word_act_v & d1b_cross_dw_q & ~d1b_pass2_q;
+
 						d2_valid_q        <= 1'b1;
-						d2_op_q           <= d1_op_q;
-						d2_pass2_q        <= d1_pass2_q;
-						d2_set_idx_q      <= d1_set_idx_q;
-						d2_orig_off_q     <= d1_orig_off_q;
+						d2_pass2_q        <= d1b_pass2_q;
+						d2_set_idx_q      <= d1b_set_idx_q;
+						d2_orig_off_q     <= d1b_orig_off_q;
 						for (int k = 0; k < 8; k++)
-							d2_bsel_idx_q[k] <= d1_bsel_idx_c[k];
-						d2_bsel_p0_q      <= d1_bsel_p0_c;
-						d2_bsel_en_q      <= d1_bsel_en_c;
-						d2_bsel_sext_q    <= d1_bsel_sext_c;
-						d2_way_hit_q      <= d1_way_hit;
-						d2_any_way_hit_q  <= |d1_way_hit;
-						// 2-input one-hot OR encoder (saves 1 LUT level on M10K tag_ram_q -> d2_hit_way_idx_q!)
-						d2_hit_way_idx_q  <= {d1_tag_match_raw[3] | d1_tag_match_raw[2],
-						                      d1_tag_match_raw[3] | d1_tag_match_raw[1]};
+							d2_bsel_idx_q[k] <= d1b_bsel_idx_q[k];
+						d2_bsel_p0_q      <= d1b_bsel_p0_q;
+						d2_bsel_en_q      <= d1b_bsel_en_q;
+						d2_bsel_sext_q    <= d1b_bsel_sext_q;
+						d2_way_hit_q      <= d1b_way_hit;
+						d2_any_way_hit_q  <= |d1b_way_hit;
+						d2_hit_way_idx_q  <= d1b_hit_way_idx;
 						d2_data_stale_q   <= 1'b0;
-						d2_plru_q         <= d1_plru_val;
-						d2_mmu_valid_q    <= mmu_d1_valid;
-						d2_mmu_hit_q      <= mmu_d1_hit;
-						d2_mmu_miss_q     <= mmu_d1_miss;
-						d2_rpn_q          <= mmu_d1_rpn;
-						d2_wimg_hi_q      <= mmu_d1_wimg[3:2];
-						d2_exc_valid_q    <= d1_exc_valid;
-						d2_exc_align_q    <= d1_exc_is_align;
-						d2_dsisr_q        <= d1_exc_dsisr;
-						d2_dar_q          <= d1_exc_dar;
-						d2_ea_munged_lo_q <= d1_ea_munged[11:3];
-						d2_next_dw_ea_q   <= d1_op_q.ea[31:3] + 29'd1;
-						d2_st_fmt64_q     <= d1_st_fmt64_c;
-						d2_cross_dw_q     <= d1_cross_dw;
-						d2_resolved_q     <= 1'b0;
-						d1_valid_q        <= 1'b0;
-						d1_stale_q        <= 1'b0;
-						d1_pass2_q        <= 1'b0;
+						d2_plru_q         <= d1b_plru_q;
+						d2_mmu_valid_q    <= d1b_mmu_valid_q;
+						d2_mmu_hit_q      <= d1b_mmu_hit_q;
+						d2_mmu_miss_q     <= d1b_mmu_miss_q;
+						d2_rpn_q          <= d1b_mmu_rpn_q;
+						d2_wimg_hi_q      <= d1b_mmu_wimg_q;
+						d2_exc_valid_q    <= d1b_exc_valid;
+						d2_exc_align_q    <= d1b_exc_is_align;
+						d2_dsisr_q        <= d1b_exc_dsisr;
+						d2_dar_q          <= d1b_exc_dar;
+						d2_ea_munged_lo_q <= d1b_ea_munged_q[11:3];
+						d2_next_dw_ea_q   <= d1b_next_dw_ea_q;
+						d2_st_fmt64_q     <= d1b_st_fmt64_q;
+						d2_cross_dw_q     <= d1b_cross_dw_q;
 					end else if (d2_retiring) begin
 						d2_valid_q      <= 1'b0;
 						d2_pass2_q      <= 1'b0;
-						d2_resolved_q   <= 1'b0;
 						d2_data_stale_q <= 1'b0;
 					end
 
-					if (d1_restore_saved) begin
-						d1_valid_q    <= 1'b1;
-						d1_stale_q    <= 1'b0;
-						d1_pass2_q    <= 1'b0;
-						d1_set_idx_q  <= calc_set_idx(mode_604e, d1_saved_op_q.ea[12], d1_saved_op_q.ea[11:5]);
-						d1_orig_off_q <= d1_saved_op_q.ea[2:0] ^ le_xor_of(msr_le, d1_saved_op_q.cop, d1_saved_op_q.size);
-						d1_saved_v_q  <= 1'b0;
+					// D1A -> D1B step & stale-D1B relaunch accounting (mark D1B stale if S_IDLE leaves idle)
+					if (d1a_step_to_d1b) begin
+						d1b_valid_q    <= 1'b1;
+						d1b_stale_q    <= sb_drain_to_fsm_wr | sb_head_comm_other |
+						                  (snoop_req & ~sb_has_comm_q & ~wb_store_commit) |
+						                  (ptw_req   & ~sb_has_comm_q & ~wb_store_commit) |
+						                  (d2_valid_q & d2_need_fsm & ~wb_flush & ~sb_has_comm_q);
+						d1b_pass2_q    <= d1a_pass2_q;
+						d1b_set_idx_q  <= d1a_set_idx_q;
+						d1b_orig_off_q <= d1a_orig_off_q;
+					end else if (d1b_step_to_d2 | d1b_do_relaunch) begin
+						d1b_valid_q <= 1'b0;
+						d1b_stale_q <= 1'b0;
+						d1b_pass2_q <= 1'b0;
+					end else if (d1b_valid_q &
+					             (sb_drain_to_fsm_wr | sb_head_comm_other |
+					              (snoop_req & ~sb_has_comm_q & ~wb_store_commit) |
+					              (ptw_req   & ~sb_has_comm_q & ~wb_store_commit) |
+					              (d2_valid_q & d2_need_fsm & ~wb_flush & ~sb_has_comm_q))) begin
+						d1b_stale_q <= 1'b1;
+					end
+
+					// D1A launch / relaunch / saved-queue accounting
+					if (d1b_do_relaunch) begin
+						if (d1a_valid_q)
+							saved_cnt_q <= 2'd1;
+						d1a_valid_q <= 1'b1;
+						d1a_stale_q <= 1'b0;
+						d1a_pass2_q <= d1b_pass2_q;
+					end else if (d1_restore_saved) begin
+						d1a_valid_q <= 1'b1;
+						d1a_stale_q <= 1'b0;
+						d1a_pass2_q <= 1'b0;
+						saved_cnt_q <= saved_cnt_q - 2'd1;
 					end else if (ex_launch) begin
-						d1_valid_q    <= 1'b1;
-						d1_stale_q    <= 1'b0;
-						d1_pass2_q    <= 1'b0;
-						d1_set_idx_q  <= calc_set_idx(mode_604e, ex_ea[12], ex_ea[11:5]);
-						d1_orig_off_q <= ex_ea[2:0] ^ le_xor_of(msr_le, ex_cop, ex_size);
+						d1a_valid_q <= 1'b1;
+						d1a_stale_q <= 1'b0;
+						d1a_pass2_q <= 1'b0;
+					end else if (d1a_step_to_d1b) begin
+						d1a_valid_q <= 1'b0;
+						d1a_stale_q <= 1'b0;
+						d1a_pass2_q <= 1'b0;
+					end else if (d1a_valid_q & ~d1a_do_relaunch) begin
+						// Any cycle D1A cannot immediately step into D1B (and isn't entering S_D1_RELAUNCH), its M10K/MMU outputs expire!
+						d1a_stale_q <= 1'b1;
 					end
 				end
-			end else if (d1_valid_q & ~state[B_D1_RELAUNCH]) begin
-				d1_stale_q <= 1'b1;
+			end else begin
+				if (d1b_valid_q)
+					d1b_stale_q <= 1'b1;
+				if (d1a_valid_q & ~state[B_D1_RELAUNCH])
+					d1a_stale_q <= 1'b1;
 			end
 
 			// -----------------------------------------------------------------
@@ -1933,50 +2190,47 @@ module ppc604_dcache_vipt (
 						fsm_cur_set_q    <= calc_set_idx(mode_604e, ptw_addr[12], ptw_addr[11:5]);
 						fsm_snoop_set2_q <= mode_604e;
 						state            <= S_PTW_LOOK;
-					end else if ((hid0_dcfi | dcfi_pend_q) & (sb_count == 3'd0) & ~d2_valid_q & ~d1_valid_q & ~d1_saved_v_q) begin
+					end else if ((hid0_dcfi | dcfi_pend_q) & (sb_count == 3'd0) &
+					             ~d2_valid_q & ~d1b_valid_q & ~d1a_valid_q & (saved_cnt_q == 2'd0)) begin
 						dcfi_pend_q <= 1'b0;
 						sweep_idx_q <= 8'd0;
 						state       <= S_SWEEP;
-					end else if (d2_valid_q & d2_need_fsm & ~wb_flush & ~sb_has_comm_q) begin
-						fsm_owner_q         <= 2'd0;
-						fsm_rpn_q           <= d2_rpn_q;
-						fsm_req_set_q       <= d2_set_idx_q;
-						fsm_cur_set_q       <= d2_set_idx_q;
+					end else begin
+						// Pre-load D2 / Prefetch RPN & set unconditionally so d2_need_fsm never gates 36 M10K-address FFs!
+						fsm_rpn_q           <= d2_valid_q ? d2_rpn_q     : pf_rpn_q;
+						fsm_req_set_q       <= d2_valid_q ? d2_set_idx_q : pf_set_q;
+						fsm_cur_set_q       <= d2_valid_q ? d2_set_idx_q : pf_set_q;
 						fsm_way_q           <= d2_eff_way;
 						fsm_after_wb_fill_q <= 1'b0;
 						fsm_after_wb_zero_q <= 1'b0;
 
-						if (~d2_mmu_valid_q | d2_mmu_miss_q) begin
-							state <= S_MMU_WAIT;
-						end else if (d2_is_word & d2_is_unc) begin
-							fsm_unc_lo_q <= (d2_st_dw_be[7:4] == 4'b0000);
-							fsm_unc_hi_q <= 32'd0;
-							state        <= S_UNC_REQ;
-						end else if (~d2_is_word & (d2_op_q.cop == COP_ICBI)) begin
-							state <= S_ICBI_REQ;
-						end else if (~d2_is_word & (d2_op_q.cop == COP_ZERO) & d2_eff_hit) begin
-							fsm_way_q  <= d2_eff_way;
-							fsm_beat_q <= 2'd0;
-							state      <= S_ZERO_WR;
+						if (d2_valid_q & d2_need_fsm & ~wb_flush & ~sb_has_comm_q) begin
+							fsm_owner_q <= 2'd0;
+							if (~d2_mmu_valid_q | d2_mmu_miss_q) begin
+								state <= S_MMU_WAIT;
+							end else if (d2_is_word & d2_is_unc) begin
+								fsm_unc_lo_q    <= (d2_st_dw_be[7:4] == 4'b0000);
+								fsm_unc_no_lo_q <= (d2_st_dw_be[3:0] == 4'b0000);
+								fsm_unc_hi_q    <= 32'd0;
+								state           <= S_UNC_REQ;
+							end else if (d2_fsm_icbi_q) begin
+								state <= S_ICBI_REQ;
+							end else if (d2_fsm_zero_q & d2_eff_hit) begin
+								state <= S_ZERO_WR;
+							end else begin
+								state <= S_PRI_TAG;
+							end
+						end else if (d1b_do_relaunch | d1a_do_relaunch | d1_restore_saved) begin
+							state <= S_D1_RELAUNCH;
+						end else if (pf_pend_q & ~d2_valid_q & ~d1b_valid_q & ~d1a_valid_q &
+						             (saved_cnt_q == 2'd0) & ~ex_valid & ~sb_has_comm_q) begin
+							fsm_owner_q      <= 2'd3;
+							fsm_snoop_set2_q <= mode_604e;
+							pf_pend_q        <= 1'b0;
+							state            <= S_PF_LOOK;
 						end else begin
-							state <= S_PRI_TAG;
+							state <= S_IDLE;
 						end
-					end else if (~d2_valid_q & d1_valid_q & d1_stale_q & ~wb_flush & ~sb_has_comm_q) begin
-						state <= S_D1_RELAUNCH;
-					end else if (d1_restore_saved) begin
-						state <= S_D1_RELAUNCH;
-					end else if (pf_pend_q & ~d2_valid_q & ~d1_valid_q & ~d1_saved_v_q & ~ex_valid & ~sb_has_comm_q) begin
-						fsm_owner_q         <= 2'd3;
-						fsm_rpn_q           <= pf_rpn_q;
-						fsm_req_set_q       <= pf_set_q;
-						fsm_cur_set_q       <= pf_set_q;
-						fsm_snoop_set2_q    <= mode_604e;
-						fsm_after_wb_fill_q <= 1'b0;
-						fsm_after_wb_zero_q <= 1'b0;
-						pf_pend_q           <= 1'b0;
-						state               <= S_PF_LOOK;
-					end else begin
-						state <= S_IDLE;
 					end
 				end
 
@@ -1991,20 +2245,19 @@ module ppc604_dcache_vipt (
 					fsm_d2_vic_dirty_q <= pri_vic_dirty_c;
 					fsm_d2_vic_rpn_q   <= fsm_lat_tag_q[pri_vic_way_c].rpn;
 					d2_plru_q          <= fsm_lat_plru_q;
-					fsm_beat_q         <= 2'd0;
 
 					if (fsm_tag_any_hit) begin
 						if (d2_is_word) begin
-							d2_resolved_q     <= 1'b1;
-							d2_data_stale_q   <= 1'b0;
-							d2_resolved_hit_q <= 1'b1;
-							d2_resolved_way_q <= fsm_tag_hit_way;
-							d2_resolved_dw_q  <= fsm_lat_data_q[fsm_tag_hit_way];
-							state             <= S_IDLE;
+							d2_data_stale_q  <= 1'b0;
+							d2_any_way_hit_q <= 1'b1;
+							d2_hit_way_idx_q <= fsm_tag_hit_way;
+							d2_way_hit_q     <= (4'b0001 << fsm_tag_hit_way);
+							d2_resolved_dw_q <= fsm_lat_data_q[fsm_tag_hit_way];
+							state            <= S_IDLE;
 						end else if (d2_op_q.cop == COP_ZERO) begin
 							fsm_way_q <= fsm_tag_hit_way;
 							state     <= S_ZERO_WR;
-						end else if ((d2_op_q.cop != COP_INVAL) & fsm_lat_tag_q[fsm_tag_hit_way].dirty) begin
+						end else if ((d2_op_q.cop != COP_INVAL) & fsm_tag_hit_dirty) begin
 							wb_rpn_q  <= fsm_rpn_q;
 							fsm_way_q <= fsm_tag_hit_way;
 							state     <= S_WB_RD;
@@ -2012,14 +2265,12 @@ module ppc604_dcache_vipt (
 							fsm_way_q <= fsm_tag_hit_way;
 							state     <= S_COP_INV;
 						end else begin
-							d2_resolved_q   <= 1'b1;
 							d2_data_stale_q <= 1'b0;
 							state           <= S_IDLE;
 						end
 					end else if (mode_604e) begin
 						state <= S_SYN_CHK;
 					end else if (~d2_is_word & (d2_op_q.cop != COP_ZERO)) begin
-						d2_resolved_q   <= 1'b1;
 						d2_data_stale_q <= 1'b0;
 						state           <= S_IDLE;
 					end else begin
@@ -2056,25 +2307,28 @@ module ppc604_dcache_vipt (
 
 				state[B_D1_RELAUNCH]: begin
 					if (wb_flush) begin
-						d1_valid_q      <= 1'b0;
-						d1_stale_q      <= 1'b0;
+						d1a_valid_q     <= 1'b0;
+						d1a_stale_q     <= 1'b0;
+						d1b_valid_q     <= 1'b0;
+						d1b_stale_q     <= 1'b0;
+						saved_cnt_q     <= 2'd0;
 						d2_valid_q      <= 1'b0;
 						d2_data_stale_q <= 1'b0;
 					end else if (d2_valid_q) begin
-						if (d1_valid_q & ~d1_saved_v_q) begin
-							d1_saved_v_q  <= 1'b1;
-							d1_saved_op_q <= d1_op_q;
-						end
-						d1_valid_q      <= 1'b1;
-						d1_stale_q      <= 1'b0;
-						d1_pass2_q      <= d2_pass2_q;
-						d1_set_idx_q    <= calc_set_idx(mode_604e, d2_op_q.ea[12], d2_op_q.ea[11:5]);
-						d1_orig_off_q   <= d2_orig_off_q;
+						if (d1b_valid_q & d1a_valid_q)
+							saved_cnt_q <= 2'd2;
+						else if (d1b_valid_q | d1a_valid_q)
+							saved_cnt_q <= 2'd1;
+						d1b_valid_q     <= 1'b0;
+						d1b_stale_q     <= 1'b0;
+						d1b_pass2_q     <= 1'b0;
+						d1a_valid_q     <= 1'b1;
+						d1a_stale_q     <= 1'b0;
+						d1a_pass2_q     <= d2_pass2_q;
 						d2_valid_q      <= 1'b0;
-						d2_resolved_q   <= 1'b0;
 						d2_data_stale_q <= 1'b0;
 					end else begin
-						d1_stale_q <= 1'b0;
+						d1a_stale_q <= 1'b0;
 					end
 					state <= S_IDLE;
 				end
@@ -2086,9 +2340,12 @@ module ppc604_dcache_vipt (
 				end
 
 				state[B_TAG_LAT]: begin
-					fsm_lat_hit_q    <= fsm_raw_hit_vec;
-					fsm_lat_plru_q   <= d1_plru_val;
-					fsm_way_pinned_q <= req_way_pinned;
+					fsm_lat_any_hit_q   <= |fsm_raw_hit_vec;
+					fsm_lat_hit_way_q   <= {fsm_raw_hit_vec[3] | fsm_raw_hit_vec[2],
+					                        fsm_raw_hit_vec[3] | fsm_raw_hit_vec[1]};
+					fsm_lat_hit_dirty_q <= |(fsm_raw_hit_vec & fsm_raw_dirty_vec);
+					fsm_lat_plru_q      <= d1a_plru_val;
+					fsm_way_pinned_q    <= req_way_pinned;
 					for (int w = 0; w < WAYS; w++) begin
 						fsm_lat_tag_q[w]  <= tag_ram_q[w];
 						fsm_lat_data_q[w] <= way_rdata_raw[w];
@@ -2111,36 +2368,30 @@ module ppc604_dcache_vipt (
 							fsm_way_q     <= fsm_d2_vic_way_q;
 							if (fsm_d2_vic_dirty_q) begin
 								wb_rpn_q            <= fsm_d2_vic_rpn_q;
-								fsm_beat_q          <= 2'd0;
 								fsm_after_wb_zero_q <= 1'b1;
 								fsm_next_state_q    <= S_WB_RD;
 							end else begin
-								fsm_beat_q       <= 2'd0;
 								fsm_next_state_q <= S_ZERO_WR;
 							end
 							state <= S_FSM_WR;
 						end else if (d2_valid_q & ((d2_op_q.cop == COP_FLUSH) | (d2_op_q.cop == COP_STORE) | (d2_op_q.cop == COP_INVAL))) begin
-							if ((d2_op_q.cop != COP_INVAL) & fsm_lat_tag_q[fsm_tag_hit_way].dirty) begin
-								wb_rpn_q   <= fsm_rpn_q;
-								fsm_way_q  <= fsm_tag_hit_way;
-								fsm_beat_q <= 2'd0;
-								state      <= S_WB_RD;
+							if ((d2_op_q.cop != COP_INVAL) & fsm_tag_hit_dirty) begin
+								wb_rpn_q  <= fsm_rpn_q;
+								fsm_way_q <= fsm_tag_hit_way;
+								state     <= S_WB_RD;
 							end else if (d2_op_q.cop != COP_STORE) begin
 								fsm_wr_tag_we_q[fsm_tag_hit_way] <= 1'b1;
-								d2_resolved_q                    <= 1'b1;
 								d2_data_stale_q                  <= 1'b0;
 								fsm_next_state_q                 <= S_IDLE;
 								state                            <= S_FSM_WR;
 							end else begin
-								d2_resolved_q   <= 1'b1;
 								d2_data_stale_q <= 1'b0;
 								state           <= S_IDLE;
 							end
 						end else begin
-							if (fsm_lat_tag_q[fsm_tag_hit_way].dirty) begin
+							if (fsm_tag_hit_dirty) begin
 								wb_rpn_q            <= fsm_rpn_q;
 								fsm_way_q           <= fsm_tag_hit_way;
-								fsm_beat_q          <= 2'd0;
 								fsm_after_wb_fill_q <= 1'b1;
 								state               <= S_WB_RD;
 							end else begin
@@ -2149,7 +2400,6 @@ module ppc604_dcache_vipt (
 								if ((fsm_owner_q == 2'd0) & fsm_d2_vic_dirty_q) begin
 									fsm_way_q           <= fsm_d2_vic_way_q;
 									wb_rpn_q            <= fsm_d2_vic_rpn_q;
-									fsm_beat_q          <= 2'd0;
 									fsm_after_wb_fill_q <= 1'b1;
 									fsm_next_state_q    <= S_WB_RD;
 								end else begin
@@ -2162,35 +2412,29 @@ module ppc604_dcache_vipt (
 					end else begin
 						fsm_cur_set_q <= fsm_req_set_q;
 						if (fsm_owner_q == 2'd3) begin
-							if (fsm_after_wb_fill_q) begin
-								fsm_beat_q <= 2'd0;
-								state      <= S_WB_RD;
-							end else begin
+							if (fsm_after_wb_fill_q)
+								state <= S_WB_RD;
+							else
 								state <= S_FILL_REQ;
-							end
 						end else if (d2_op_q.cop == COP_ZERO) begin
 							fsm_way_q <= fsm_d2_vic_way_q;
 							if (fsm_d2_vic_dirty_q) begin
 								wb_rpn_q            <= fsm_d2_vic_rpn_q;
-								fsm_beat_q          <= 2'd0;
 								fsm_after_wb_zero_q <= 1'b1;
 								state               <= S_WB_RD;
 							end else begin
-								fsm_beat_q <= 2'd0;
-								state      <= S_ZERO_WR;
+								state <= S_ZERO_WR;
 							end
 						end else if (d2_is_word) begin
 							fsm_way_q <= fsm_d2_vic_way_q;
 							if (fsm_d2_vic_dirty_q) begin
 								wb_rpn_q            <= fsm_d2_vic_rpn_q;
-								fsm_beat_q          <= 2'd0;
 								fsm_after_wb_fill_q <= 1'b1;
 								state               <= S_WB_RD;
 							end else begin
 								state <= S_FILL_REQ;
 							end
 						end else begin
-							d2_resolved_q   <= 1'b1;
 							d2_data_stale_q <= 1'b0;
 							state           <= S_IDLE;
 						end
@@ -2206,8 +2450,6 @@ module ppc604_dcache_vipt (
 						wb_capt_idx_q <= fsm_beat_q;
 						if (fsm_beat_q == 2'd3)
 							wb_rd_done_q <= 1'b1;
-						else
-							fsm_beat_q <= fsm_beat_q + 2'd1;
 						state <= S_WB_RD;
 					end else begin
 						wb_rd_capt_q <= 1'b0;
@@ -2228,11 +2470,10 @@ module ppc604_dcache_vipt (
 							end
 						end else if (fsm_after_wb_fill_q) begin
 							fsm_after_wb_fill_q <= 1'b0;
-							if ((fsm_cur_set_q != fsm_req_set_q) & (fsm_owner_q == 2'd0) & fsm_d2_vic_dirty_q) begin
+							if ((fsm_cur_set_q[7] != fsm_req_set_q[7]) & (fsm_owner_q == 2'd0) & fsm_d2_vic_dirty_q) begin
 								fsm_cur_set_q       <= fsm_req_set_q;
 								fsm_way_q           <= fsm_d2_vic_way_q;
 								wb_rpn_q            <= fsm_d2_vic_rpn_q;
-								fsm_beat_q          <= 2'd0;
 								fsm_after_wb_fill_q <= 1'b1;
 								state               <= S_WB_RD;
 							end else begin
@@ -2245,13 +2486,10 @@ module ppc604_dcache_vipt (
 							fsm_after_wb_zero_q <= 1'b0;
 							fsm_cur_set_q       <= fsm_req_set_q;
 							fsm_way_q           <= fsm_d2_vic_way_q;
-							fsm_beat_q          <= 2'd0;
 							state               <= S_ZERO_WR;
 						end else begin
-							if (fsm_owner_q == 2'd0) begin
-								d2_resolved_q   <= 1'b1;
+							if (fsm_owner_q == 2'd0)
 								d2_data_stale_q <= 1'b0;
-							end
 							state <= S_IDLE;
 						end
 					end else begin
@@ -2262,7 +2500,6 @@ module ppc604_dcache_vipt (
 				state[B_FILL_REQ]: begin
 					if (mem_ack) begin
 						fill_buf_q <= mem_rdata;
-						fsm_beat_q <= 2'd0;
 						state      <= S_FILL_WR;
 					end else begin
 						state <= S_FILL_REQ;
@@ -2270,29 +2507,26 @@ module ppc604_dcache_vipt (
 				end
 
 				state[B_FILL_WR]: begin
+					if (fsm_owner_q == 2'd0) begin
+						d2_data_stale_q  <= 1'b0;
+						d2_any_way_hit_q <= 1'b1;
+						d2_hit_way_idx_q <= fsm_way_q;
+						d2_way_hit_q     <= (4'b0001 << fsm_way_q);
+						d2_resolved_dw_q <= fill_buf_q[255 - 64*d2_ea_munged_lo_q[4:3] -: 64];
+					end
 					if (fsm_beat_q == 2'd3) begin
-						if (fsm_owner_q == 2'd0) begin
-							d2_resolved_q     <= 1'b1;
-							d2_data_stale_q   <= 1'b0;
-							d2_resolved_hit_q <= 1'b1;
-							d2_resolved_way_q <= fsm_way_q;
-							d2_resolved_dw_q  <= fill_buf_q[255 - 64*d2_ea_munged_lo_q[4:3] -: 64];
-						end
 						state <= S_IDLE;
 					end else begin
-						fsm_beat_q <= fsm_beat_q + 2'd1;
-						state      <= S_FILL_WR;
+						state <= S_FILL_WR;
 					end
 				end
 
 				state[B_ZERO_WR]: begin
 					if (fsm_beat_q == 2'd3) begin
-						d2_resolved_q   <= 1'b1;
 						d2_data_stale_q <= 1'b0;
 						state           <= S_IDLE;
 					end else begin
-						fsm_beat_q <= fsm_beat_q + 2'd1;
-						state      <= S_ZERO_WR;
+						state <= S_ZERO_WR;
 					end
 				end
 
@@ -2301,17 +2535,17 @@ module ppc604_dcache_vipt (
 						if (~fsm_unc_lo_q)
 							fsm_unc_hi_q <= mem_rdata[31:0];
 
-						if (~fsm_unc_lo_q & (d2_st_dw_be[3:0] != 4'b0000)) begin
+						if (~fsm_unc_lo_q & ~fsm_unc_no_lo_q) begin
 							fsm_unc_lo_q <= 1'b1;
 							state        <= S_UNC_REQ;
 						end else begin
-							d2_resolved_q     <= 1'b1;
-							d2_data_stale_q   <= 1'b0;
-							d2_resolved_hit_q <= 1'b0;
-							d2_resolved_dw_q  <= fsm_unc_lo_q
-							                     ? {fsm_unc_hi_q, mem_rdata[31:0]}
-							                     : {mem_rdata[31:0], 32'd0};
-							state             <= S_IDLE;
+							d2_data_stale_q  <= 1'b0;
+							d2_any_way_hit_q <= 1'b0;
+							d2_way_hit_q     <= 4'b0000;
+							d2_resolved_dw_q <= fsm_unc_lo_q
+							                    ? {fsm_unc_hi_q, mem_rdata[31:0]}
+							                    : {mem_rdata[31:0], 32'd0};
+							state            <= S_IDLE;
 						end
 					end else begin
 						state <= S_UNC_REQ;
@@ -2324,7 +2558,6 @@ module ppc604_dcache_vipt (
 				end
 
 				state[B_SB_RES]: begin
-					fsm_beat_q <= 2'd0;
 					if (fsm_tag_any_hit) begin
 						fsm_wr_tag_we_q    <= sb[sb_head].is_unc ? 4'b0000 : (4'b0001 << fsm_tag_hit_way);
 						fsm_wr_data_way_q  <= fsm_tag_hit_way;
@@ -2353,7 +2586,7 @@ module ppc604_dcache_vipt (
 						state        <= S_SB_UNC_REQ;
 					end else begin
 						fsm_cur_set_q <= fsm_req_set_q;
-						if (~(fsm_cur_set_q == fsm_req_set_q)) begin
+						if (fsm_cur_set_q[7] != fsm_req_set_q[7]) begin
 							state <= S_SB_LOOK;
 						end else begin
 							fsm_way_q <= pri_vic_way_c;
@@ -2383,7 +2616,6 @@ module ppc604_dcache_vipt (
 
 				state[B_ICBI_REQ]: begin
 					if (icbi_ack) begin
-						d2_resolved_q   <= 1'b1;
 						d2_data_stale_q <= 1'b0;
 						state           <= S_IDLE;
 					end else begin
@@ -2399,11 +2631,10 @@ module ppc604_dcache_vipt (
 				state[B_SNOOP_RES]: begin
 					if (~hid0_dce) begin
 						state <= S_IDLE;
-					end else if (fsm_tag_any_hit & fsm_lat_tag_q[fsm_tag_hit_way].dirty) begin
-						wb_rpn_q   <= fsm_rpn_q;
-						fsm_way_q  <= fsm_tag_hit_way;
-						fsm_beat_q <= 2'd0;
-						state      <= S_WB_RD;
+					end else if (fsm_tag_any_hit & fsm_tag_hit_dirty) begin
+						wb_rpn_q  <= fsm_rpn_q;
+						fsm_way_q <= fsm_tag_hit_way;
+						state     <= S_WB_RD;
 					end else if (fsm_tag_any_hit & fsm_snoop_we_q) begin
 						fsm_wr_tag_we_q   <= (4'b0001 << fsm_tag_hit_way);
 						fsm_wr_byte_we_q  <= 8'h00;
@@ -2435,20 +2666,16 @@ module ppc604_dcache_vipt (
 
 				state[B_PTW_RES]: begin
 					if (hid0_dce & fsm_tag_any_hit) begin
-						if (ptw_we) begin
-							fsm_wr_tag_we_q    <= (4'b0001 << fsm_tag_hit_way);
-							fsm_wr_data_way_q  <= fsm_tag_hit_way;
-							fsm_wr_byte_we_q   <= ptw_addr[2] ? {4'b0000, ptw_be} : {ptw_be, 4'b0000};
-							fsm_wr_data_addr_q <= {fsm_cur_set_q, ptw_addr[4:3]};
-							fsm_snoop_ack_q    <= 1'b0;
-							fsm_ptw_ack_q      <= 1'b1;
-							fsm_ptw_rdata_q    <= ptw_addr[2] ? ptw_dw_comb[31:0] : ptw_dw_comb[63:32];
-							fsm_sb_pop_q       <= 1'b0;
-							fsm_next_state_q   <= S_IDLE;
-							state              <= S_FSM_WR;
-						end else begin
-							state <= S_IDLE;
-						end
+						fsm_wr_tag_we_q    <= ptw_we ? (4'b0001 << fsm_tag_hit_way) : 4'b0000;
+						fsm_wr_data_way_q  <= fsm_tag_hit_way;
+						fsm_wr_byte_we_q   <= ptw_we ? (ptw_addr[2] ? {4'b0000, ptw_be} : {ptw_be, 4'b0000}) : 8'h00;
+						fsm_wr_data_addr_q <= {fsm_cur_set_q, ptw_addr[4:3]};
+						fsm_snoop_ack_q    <= 1'b0;
+						fsm_ptw_ack_q      <= 1'b1;
+						fsm_ptw_rdata_q    <= ptw_addr[2] ? ptw_dw_comb[31:0] : ptw_dw_comb[63:32];
+						fsm_sb_pop_q       <= 1'b0;
+						fsm_next_state_q   <= S_IDLE;
+						state              <= S_FSM_WR;
 					end else if (hid0_dce & fsm_snoop_set2_q) begin
 						fsm_snoop_set2_q <= 1'b0;
 						fsm_cur_set_q    <= {~fsm_cur_set_q[7], fsm_cur_set_q[6:0]};
@@ -2459,10 +2686,18 @@ module ppc604_dcache_vipt (
 				end
 
 				state[B_PTW_MEM]: begin
-					if (mem_ack)
-						state <= S_IDLE;
-					else
+					if (mem_ack) begin
+						fsm_wr_tag_we_q   <= 4'b0000;
+						fsm_wr_byte_we_q  <= 8'h00;
+						fsm_snoop_ack_q   <= 1'b0;
+						fsm_ptw_ack_q     <= 1'b1;
+						fsm_ptw_rdata_q   <= mem_rdata[31:0];
+						fsm_sb_pop_q      <= 1'b0;
+						fsm_next_state_q  <= S_IDLE;
+						state             <= S_FSM_WR;
+					end else begin
 						state <= S_PTW_MEM;
+					end
 				end
 
 				state[B_PF_LOOK]: begin
@@ -2471,14 +2706,13 @@ module ppc604_dcache_vipt (
 				end
 
 				state[B_PF_RES]: begin
-					fsm_beat_q <= 2'd0;
 					if (fsm_tag_any_hit) begin
 						state <= S_IDLE;
 					end else if (fsm_snoop_set2_q) begin
 						fsm_snoop_set2_q <= 1'b0;
 						fsm_cur_set_q    <= {~fsm_req_set_q[7], fsm_req_set_q[6:0]};
 						state            <= S_PF_LOOK;
-					end else if (fsm_cur_set_q != fsm_req_set_q) begin
+					end else if (fsm_cur_set_q[7] != fsm_req_set_q[7]) begin
 						fsm_cur_set_q <= fsm_req_set_q;
 						state         <= S_PF_LOOK;
 					end else begin
@@ -2494,7 +2728,6 @@ module ppc604_dcache_vipt (
 				end
 
 				state[B_COP_INV]: begin
-					d2_resolved_q   <= 1'b1;
 					d2_data_stale_q <= 1'b0;
 					state           <= S_IDLE;
 				end
@@ -2515,7 +2748,9 @@ module ppc604_dcache_vipt (
 
 	/* synthesis translate_off */
 	logic [63:0] dbg_rdata_ref;
+	logic [31:0] dbg_lfs_word;
 	always_comb begin
+		dbg_lfs_word = d2_orig_off_q[2] ? d2_merged_dw[31:0] : d2_merged_dw[63:32];
 		for (int k = 0; k < 8; k++) begin
 			automatic logic [7:0] sb_v;
 			sb_v = d2_bsel_p0_q[k]
@@ -2526,14 +2761,90 @@ module ppc604_dcache_vipt (
 			                          : {8{d2_bsel_sext_q[k] & sb_v[7]}};
 		end
 	end
+	logic [2:0] dbg_inflight_q;
 	logic dbg_was_idle_or_mmuw_q;
+	wire d1a_op_load_idle_c = d2_step_pass2 | d1b_do_relaunch | ~d1a_valid_q |
+	                          (~wb_flush & ~d1a_stale_q & (~d1b_valid_q | (~d1b_stale_q & ~d2_blocking)));
+	wire d1a_op_we_c = (state[B_D1_RELAUNCH] & d2_valid_q) | (state[B_IDLE] & d1a_op_load_idle_c);
+	req_op_t dbg_d1a_op_ref_q;
 	always_ff @(posedge clk) begin
+		if (d1a_op_we_c) begin
+			if ((state[B_D1_RELAUNCH] & d2_valid_q) | (state[B_IDLE] & d2_step_pass2)) begin
+				dbg_d1a_op_ref_q <= d2_op_q;
+				if (state[B_IDLE])
+					dbg_d1a_op_ref_q.ea <= pass2_ea;
+			end else if (d1b_do_relaunch) begin
+				dbg_d1a_op_ref_q <= d1b_op_q;
+			end else if (d1_restore_saved) begin
+				dbg_d1a_op_ref_q <= saved_op_q[0];
+			end else begin
+				dbg_d1a_op_ref_q.ea        <= ex_ea;
+				dbg_d1a_op_ref_q.insn      <= ex_insn;
+				dbg_d1a_op_ref_q.we        <= ex_we;
+				dbg_d1a_op_ref_q.rd        <= ex_rd;
+				dbg_d1a_op_ref_q.cop       <= ex_cop;
+				dbg_d1a_op_ref_q.size      <= ex_size;
+				dbg_d1a_op_ref_q.sext      <= ex_sext;
+				dbg_d1a_op_ref_q.brev      <= ex_brev;
+				dbg_d1a_op_ref_q.ljust     <= ex_ljust;
+				dbg_d1a_op_ref_q.str_bytes <= ex_str_bytes;
+				dbg_d1a_op_ref_q.is_fp     <= ex_is_fp;
+				dbg_d1a_op_ref_q.is_fsgl   <= ex_is_fsgl;
+				dbg_d1a_op_ref_q.wconv_pre <= ex_wconv_pre;
+				dbg_d1a_op_ref_q.is_multi  <= ex_is_multi;
+				dbg_d1a_op_ref_q.is_ext    <= ex_is_ext;
+				dbg_d1a_op_ref_q.resv      <= ex_resv;
+				dbg_d1a_op_ref_q.wdata     <= ex_wdata;
+			end
+		end
+		if (~reset & (d1a_op_we_bank != {4{d1a_op_we_c}}))
+			$fatal(1, "d1a_op_we_bank mismatch");
+		if (~reset & d1a_valid_q & (d1a_op_q != dbg_d1a_op_ref_q))
+			$fatal(1, "d1a_op_q diverged from reference!");
 		dbg_was_idle_or_mmuw_q <= ~reset & (state[B_IDLE] | state[B_MMU_WAIT]);
+		if (reset | wb_flush) begin
+			dbg_inflight_q <= 3'd0;
+		end else begin
+			case ({ex_launch, d2_retiring})
+				2'b10:   dbg_inflight_q <= dbg_inflight_q + 3'd1;
+				2'b01:   dbg_inflight_q <= dbg_inflight_q - 3'd1;
+				default: ;
+			endcase
+			if (dbg_inflight_q != ({2'd0, d2_valid_q} + {2'd0, d1b_valid_q} + {2'd0, d1a_valid_q} + {1'b0, saved_cnt_q}))
+				$fatal(1, "D-cache internal inflight mismatch: cnt=%0d d2=%0b d1b=%0b d1a=%0b saved=%0d",
+				       dbg_inflight_q, d2_valid_q, d1b_valid_q, d1a_valid_q, saved_cnt_q);
+			if ((saved_cnt_q != 2'd0) & (({1'b0, d2_valid_q} + {1'b0, d1b_valid_q} + {1'b0, d1a_valid_q}) > 2'd1))
+				$fatal(1, "saved_cnt_q invariant violated: saved=%0d d2=%0b d1b=%0b d1a=%0b",
+				       saved_cnt_q, d2_valid_q, d1b_valid_q, d1a_valid_q);
+			if (ex_launch & d1a_valid_q & ~d1a_step_to_d1b)
+				$fatal(1, "ex_launch overwrote occupied D1A!");
+			if (d1a_step_to_d1b & d1b_valid_q & ~d1b_step_to_d2)
+				$fatal(1, "d1a_step_to_d1b overwrote occupied D1B!");
+			if (d1b_step_to_d2 & d2_valid_q & ~d2_retiring)
+				$fatal(1, "d1b_step_to_d2 overwrote occupied D2!");
+		end
 		if (~reset & d2_resp_valid & ~d2_exc_valid_q & d2_is_word & d2_op_q.rd & (d2_rdata_comb != dbg_rdata_ref))
 			$fatal(1, "d2_rdata_comb mismatch: got=%016h exp=%016h sz=%0d p2=%0b p0=%08b en=%08b sext=%08b p0dw=%016h p0rot=%016h",
 			       d2_rdata_comb, dbg_rdata_ref, d2_op_q.size, d2_pass2_q, d2_bsel_p0_q, d2_bsel_en_q, d2_bsel_sext_q, d2_pass0_dw_q, d2_pass0_rot_q);
+		if (~reset & d2_valid_q & (d2_rdata_denorm != ((dbg_lfs_word[30:23] == 8'd0) & (dbg_lfs_word[22:0] != 23'd0))))
+			$fatal(1, "d2_rdata_denorm mismatch: got=%0b word=%08h", d2_rdata_denorm, dbg_lfs_word);
+		if (~reset & (d2_lwarx_retire_c != (d2_retiring & ~d2_exc_valid_q & d2_is_lwarx)))
+			$fatal(1, "d2_lwarx_retire_c mismatch");
+		if (~reset & state[B_UNC_REQ] & (fsm_unc_no_lo_q != (d2_st_dw_be[3:0] == 4'b0000)))
+			$fatal(1, "fsm_unc_no_lo_q mismatch");
+		if (~reset & state[B_IDLE] & d2_valid_q & ~d2_resolved_q & (d2_dp_way_idx_q != d2_hit_way_idx_q))
+			$fatal(1, "d2_dp_way_idx_q mismatch");
+		if (~reset & d2_valid_q & (d2_sb_wimg_q != d2_wimg_hi_q))
+			$fatal(1, "d2_sb_wimg_q mismatch");
+		if (~reset & d2_valid_q & d2_pass2_q & (p0_cam_pa_dw_q != p0_st_pa_dw_q))
+			$fatal(1, "p0_cam_pa_dw_q mismatch");
 		if (~reset & ~$onehot(state))
 			$fatal(1, "One-hot FSM invariant violated: state=%0h", state);
+		if (~reset & fsm_ptw_ack_q & ~state[B_FSM_WR])
+			$fatal(1, "fsm_ptw_ack_q high outside S_FSM_WR!");
+		if (~reset & ((state[B_WB_REQ] & fsm_after_wb_fill_q) | state[B_SB_RES] | state[B_PF_RES]) &
+		    (fsm_cur_set_q[6:0] != fsm_req_set_q[6:0]))
+			$fatal(1, "fsm_cur_set_q[6:0] diverged from fsm_req_set_q[6:0]!");
 		if (~reset & (d2_hit_ready_fast != d2_hit_ready_ref))
 			$fatal(1, "d2_hit_ready_fast mismatch");
 		if (~reset & (d2_step_pass2 != d2_step_pass2_ref))
@@ -2589,7 +2900,7 @@ module ppc604_dcache_vipt (
 	end
 	/* synthesis translate_on */
 
-	wire _unused_dcache_ok = &{1'b0, mmu_d1_wimg[1:0], d2_lfs_word[31], sb_comm_count,
+	wire _unused_dcache_ok = &{1'b0, mmu_d1_wimg[1:0], sb_comm_count,
 	                           d2_way_hit_q, d2_hit_ready_ref, d2_need_fsm_ref, d2_step_pass2_ref};
 
 endmodule
