@@ -1018,7 +1018,7 @@ int main(int argc, char** argv) {
                 uint64_t exp = 0;
                 for (uint8_t b = 0; b < sz; b++) {
                     uint32_t m_off = ((pa_off + b) & ~7u) | (((pa_off + b) & 7u) ^ (le ? 0u : 0u));
-                    // Note: PowerPC munging XORs the starting EA by xmask, then reads consecutive big-endian bytes!
+                    // PowerPC LE munging XORs starting EA by xmask, then reads consecutive big-endian bytes
                     uint32_t byte_idx = (pa_off ^ xmask) + b;
                     exp = (exp << 8) | gold[byte_idx];
                 }
@@ -1167,11 +1167,11 @@ int main(int argc, char** argv) {
                 h.dut->snoop_addr = (TORTURE_PA_BASE + snoop_line_off) >> 5;
             }
 
-            // Issue new request back-to-back on EVERY clock cycle without waiting for D2!
+            // Issue new request back-to-back on EVERY clock cycle without waiting for D2 (up to 3 in flight: D2 + D1B + D1A)!
             bool drive_req = false;
             InFlightOp next_op{};
             uint32_t next_ea = 0;
-            if (issued < STREAM_OPS && (inflight.size() - head_idx) < 2) {
+            if (issued < STREAM_OPS && (inflight.size() - head_idx) < 3) {
                 uint32_t r    = rng();
                 uint32_t page = (r >> 4) & 0xFu;
                 uint8_t  sz   = (1u << ((r >> 10) & 1u)) * (((r >> 11) & 1u) ? 2u : 1u); // 1, 2, or 4
@@ -1477,9 +1477,10 @@ int main(int argc, char** argv) {
         h.dut->ex_size       = 4;
         h.dut->ex_ea         = EA_CI_SAME;
         while (true) { h.dut->eval(); if (h.dut->ex_ready) break; h.tick(); }
-        h.tick(); // EX -> D1
+        h.tick(); // EX -> D1A
         h.dut->ex_valid = 0;
-        h.tick(); // D1 -> D2 (stalled by wb_older_busy=1)
+        h.tick(); // D1A -> D1B
+        h.tick(); // D1B -> D2 (stalled by wb_older_busy=1)
         h.dut->wb_store_commit = 1;
         h.tick();
         h.dut->wb_store_commit = 0;
@@ -1753,9 +1754,10 @@ int main(int argc, char** argv) {
         h.dut->ex_valid = 1; h.dut->ex_we = 1; h.dut->ex_rd = 0; h.dut->ex_cop = COP_WORD;
         h.dut->ex_size  = 4; h.dut->ex_ea = PA_P0 + 30; h.dut->ex_wdata = 0xCAFE14D4u;
         while (true) { h.dut->eval(); if (h.dut->ex_ready) break; h.tick(); }
-        h.tick(); // EX -> D1 (Pass 0)
+        h.tick(); // EX -> D1A (Pass 0)
         h.dut->ex_valid = 0;
-        h.tick(); // D1 -> D2 (Pass 0 hits, steps to Pass 2!)
+        h.tick(); // D1A -> D1B (Pass 0)
+        h.tick(); // D1B -> D2 (Pass 0 hits, steps to Pass 2!)
         h.tick(); // S_D1_RELAUNCH (Pass 2)
 
         // Assert snoop_we on Pass-0 line (PA_P0+0) while Pass-2 (PA_P0+32) is missing/refilling!
@@ -1788,7 +1790,148 @@ int main(int argc, char** argv) {
               "14d-4 mid-pass2 snoop unpinning failed: w28=0x%llx w32=0x%llx",
               (unsigned long long)h.load32(PA_P0 + 28).rdata, (unsigned long long)h.load32(PA_P0 + 32).rdata);
 
-        std::printf("[ppc_mem] Test 14 (Directed regressions: S_IDLE snoop/SB deadlock & WT/CI/PTW ordering, CI stale-flag guard, BE/LE MMIO mem_be, 604e SB synonym/victim/pass-0 unpinning) PASSED!\n");
+        // --- 14e: 3-Stage (D1A -> D1B -> D2) 3-Op Simultaneous In-Flight Lockstep Stress ---
+        // Exercises M0 (D2), M1 (D1B), M2 (D1A) all valid simultaneously under:
+        //   (1) wb_ready=0 multi-cycle stalls in S_IDLE (0-bubble D1B->D2 + stale D1A relaunch)
+        //   (2) L1D miss on M0 (stale D1B + stale D1A saved queue ordering)
+        //   (3) Unaligned BE 4-KB page-crossing store M0 missing DTLB on BOTH Pass 0 and Pass 2
+        //       while saved_op_q[0..1] holds M1 and M2!
+        {
+            const uint32_t VA_E0 = 0x100E0000u;
+            const uint32_t VA_E1 = 0x100E1000u;
+            const uint32_t PA_E0 = 0x001B0000u;
+            const uint32_t PA_E1 = 0x001B1000u;
+            h.dut->msr_dr = 1;
+            h.dut->msr_le = 0;
+            h.install_pte(h.dut->sdr1, 0x1111u, VA_E0, PA_E0 >> 12, 0x2, 0x2, false, 4, true, true);
+            h.install_pte(h.dut->sdr1, 0x1111u, VA_E1, PA_E1 >> 12, 0x2, 0x2, true,  5, true, true);
+            h.ram_wr32(PA_E0 + 0x000, 0x14E00001u);
+            h.ram_wr32(PA_E0 + 0x004, 0x14E00002u);
+            h.ram_wr32(PA_E0 + 0x020, 0x14E00003u);
+            h.ram_wr32(PA_E0 + 0xFFCu, 0x11223344u);
+            h.ram_wr32(PA_E1 + 0x000, 0x55667788u);
+            h.ram_wr32(PA_E1 + 0x040, 0x14E10040u);
+
+            auto run_three_pipelined = [&](const MemReq& m0, const MemReq& m1, const MemReq& m2,
+                                           int wb_stall_cycles, MemResp out[3]) {
+                const MemReq reqs[3] = {m0, m1, m2};
+                int iss = 0, ret = 0, stall_left = wb_stall_cycles, commits_due = 0;
+                int guard = 0;
+                while (ret < 3 || commits_due > 0) {
+                    CHECK(++guard < 2000, "14e 3-op pipeline timed out at iss=%d ret=%d", iss, ret);
+                    h.dut->wb_store_commit = (commits_due > 0) ? 1 : 0;
+                    if (commits_due > 0) commits_due--;
+
+                    if (iss < 3) {
+                        const auto& rq = reqs[iss];
+                        h.dut->ex_valid     = 1;
+                        h.dut->ex_ea        = rq.ea;
+                        h.dut->ex_insn      = rq.insn;
+                        h.dut->ex_we        = rq.we ? 1 : 0;
+                        h.dut->ex_rd        = rq.rd ? 1 : 0;
+                        h.dut->ex_cop       = rq.cop;
+                        h.dut->ex_size      = rq.size;
+                        h.dut->ex_sext      = rq.sext ? 1 : 0;
+                        h.dut->ex_brev      = rq.brev ? 1 : 0;
+                        h.dut->ex_ljust     = rq.ljust ? 1 : 0;
+                        h.dut->ex_str_bytes = rq.str_bytes;
+                        h.dut->ex_is_fp     = rq.is_fp ? 1 : 0;
+                        h.dut->ex_is_fsgl   = rq.is_fsgl ? 1 : 0;
+                        h.dut->ex_wconv_pre = rq.wconv_pre ? 1 : 0;
+                        h.dut->ex_is_multi  = rq.is_multi ? 1 : 0;
+                        h.dut->ex_is_ext    = rq.is_ext ? 1 : 0;
+                        h.dut->ex_resv      = rq.resv;
+                        h.dut->ex_wdata     = rq.wdata;
+                    } else {
+                        h.dut->ex_valid = 0;
+                    }
+
+                    // Hold wb_ready=0 when all 3 ops are in flight and M0 first asserts d2_resp_valid
+                    h.dut->wb_ready = 1;
+                    h.dut->eval();
+                    if (h.dut->d2_resp_valid && ret == 0 && stall_left > 0) {
+                        h.dut->wb_ready = 0;
+                        stall_left--;
+                    }
+                    h.dut->eval();
+                    h.step_downstream_bus();
+                    h.dut->eval();
+
+                    bool acc = (iss < 3) && (h.dut->ex_ready != 0);
+                    bool fin = (h.dut->d2_resp_valid != 0) && (h.dut->wb_ready != 0);
+                    if (fin) {
+                        CHECK(ret < 3, "14e extra retirement!");
+                        out[ret].rdata       = h.dut->d2_rdata;
+                        out[ret].store_alloc = h.dut->d2_store_alloc != 0;
+                        out[ret].exc_valid   = h.dut->d2_exc_valid != 0;
+                        if (out[ret].store_alloc) commits_due++;
+                        ret++;
+                    }
+                    if (acc) iss++;
+
+                    h.dut->clk = 1; h.dut->eval();
+                    h.dut->clk = 0; h.dut->eval();
+                    h.cycle++;
+                }
+                h.dut->wb_ready        = 1;
+                h.dut->ex_valid        = 0;
+                h.dut->wb_store_commit = 0;
+                h.wait_sb_empty();
+            };
+
+            // Warm TLB & L1D for 14e-1 (wb_ready=0 stall with 3 ops in D2, D1B, D1A + Store->Load SB forward!)
+            CHECK(h.load32(VA_E0 + 0x000).rdata == 0x14E00001u, "14e warm 0 failed");
+            CHECK(h.load32(VA_E0 + 0x020).rdata == 0x14E00003u, "14e warm 1 failed");
+            {
+                MemReq m0, m1, m2;
+                m0.ea = VA_E0 + 0x000; m0.we = true; m0.size = 4; m0.wdata = 0xCAFE14E1u;
+                m1.ea = VA_E0 + 0x000; m1.rd = true; m1.size = 4; // 1 cycle behind store M0!
+                m2.ea = VA_E0 + 0x020; m2.rd = true; m2.size = 4; // 2 cycles behind store M0!
+                MemResp out[3];
+                run_three_pipelined(m0, m1, m2, /*wb_stall_cycles=*/2, out);
+                CHECK(!out[0].exc_valid && !out[1].exc_valid && !out[2].exc_valid, "14e-1 faulted");
+                CHECK(out[1].rdata == 0xCAFE14E1u && out[2].rdata == 0x14E00003u,
+                      "14e-1 3-op wb_ready stall mismatch: r1=0x%llx r2=0x%llx",
+                      (unsigned long long)out[1].rdata, (unsigned long long)out[2].rdata);
+            }
+
+            // 14e-2: 3 ops in D2, D1B, D1A where M0 misses L1D (VA_E1 + 0x040 cold in L1D, warm in DTLB)
+            CHECK(h.load32(VA_E1 + 0x000).rdata == 0x55667788u, "14e-2 warm DTLB VA_E1 failed");
+            h.do_snoop(PA_E1 + 0x040, true);
+            {
+                MemReq m0, m1, m2;
+                m0.ea = VA_E1 + 0x040; m0.rd = true; m0.size = 4; // L1D miss!
+                m1.ea = VA_E0 + 0x000; m1.we = true; m1.size = 4; m1.wdata = 0xBEEF14E2u;
+                m2.ea = VA_E0 + 0x000; m2.rd = true; m2.size = 4;
+                MemResp out[3];
+                run_three_pipelined(m0, m1, m2, /*wb_stall_cycles=*/0, out);
+                CHECK(!out[0].exc_valid && !out[1].exc_valid && !out[2].exc_valid, "14e-2 faulted");
+                CHECK(out[0].rdata == 0x14E10040u && out[2].rdata == 0xBEEF14E2u,
+                      "14e-2 L1D miss 3-op FIFO mismatch: r0=0x%llx r2=0x%llx",
+                      (unsigned long long)out[0].rdata, (unsigned long long)out[2].rdata);
+            }
+
+            // 14e-3: Flush BOTH DTLB entries (VA_E0 & VA_E1) and stream:
+            //   M0 = unaligned BE 4-KB page-crossing store at VA_E0 + 0xFFE (misses DTLB on Pass 0 AND Pass 2!)
+            //   M1 = unaligned BE 4-KB page-crossing load  at VA_E0 + 0xFFE (reads M0's bytes!)
+            //   M2 = load at VA_E1 + 0x000 (reads low half of M0 + remaining word!)
+            h.do_tlbie(VA_E0);
+            h.do_tlbie(VA_E1);
+            {
+                MemReq m0, m1, m2;
+                m0.ea = VA_E0 + 0xFFEu; m0.we = true; m0.size = 4; m0.wdata = 0xA1B2C3D4u;
+                m1.ea = VA_E0 + 0xFFEu; m1.rd = true; m1.size = 4;
+                m2.ea = VA_E1 + 0x000u; m2.rd = true; m2.size = 4;
+                MemResp out[3];
+                run_three_pipelined(m0, m1, m2, /*wb_stall_cycles=*/1, out);
+                CHECK(!out[0].exc_valid && !out[1].exc_valid && !out[2].exc_valid, "14e-3 faulted");
+                CHECK(out[1].rdata == 0xA1B2C3D4u && out[2].rdata == 0xC3D47788u,
+                      "14e-3 dual-DTLB-miss + page-crossing Pass-2 saved_q[0..1] mismatch: r1=0x%llx r2=0x%llx",
+                      (unsigned long long)out[1].rdata, (unsigned long long)out[2].rdata);
+            }
+        }
+
+        std::printf("[ppc_mem] Test 14 (Directed regressions: S_IDLE snoop/SB deadlock & WT/CI/PTW ordering, CI stale-flag guard, BE/LE MMIO mem_be, 604e SB synonym/victim/pass-0 unpinning, 3-op D1A->D1B->D2 lockstep) PASSED!\n");
     }
 
     std::printf("[ppc_mem] ALL 14 DIRECTED & RANDOMIZED TORTURE SUITES PASSED! (cycles=%llu, DTLB_walks=%u, L1D_hits=%u, L1D_misses=%u)\n",
