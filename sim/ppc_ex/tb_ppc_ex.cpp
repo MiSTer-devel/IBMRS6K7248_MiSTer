@@ -73,6 +73,7 @@ void clear_wb_inputs(Vppc_ex_tb* tb) {
     tb->wb_crbb = 0;
     tb->wb_crtt = 0;
     tb->wb_sr_idx = 0;
+    tb->wb_ram_raddr = 0;
     tb->wb_op_a = 0;
     tb->wb_op_b = 0;
     tb->wb_stwcx_ok = 0;
@@ -1242,7 +1243,35 @@ void test_spr_pmu_wb(Vppc_ex_tb* tb) {
     if (!tb->wb_exc_taken || tb->wb_exc_vector != 0x0100) fail("Soft reset 0x0100 failed");
     tick(tb);
 
-    std::printf("[PASS] ppc604_spr_pmu_wb: all 13 vectors, 604/604e SPRs, HID1, SE/BE trace, IABR/DABR, MCHK, active PMU verified\n");
+    // ---- Test 8: Sync-read SDP M10K backing SR[0..15], BAT[0..15], and SPRG[0..3] ----
+    wb_reset_mode(tb, true, 0x4);
+    wb_mtspr(tb, 272, 0xCAFEBABEu); // SPRG0 (RAM addr 32)
+    wb_mtspr(tb, 275, 0x12345678u); // SPRG3 (RAM addr 35)
+    wb_mtspr(tb, 528, 0xFFFFFFFFu); // IBAT0U (RAM addr 16, masked 0xFFFE1FFF)
+    wb_mtspr(tb, 537, 0xFFFFFFFFu); // DBAT0L (RAM addr 25, masked 0xFFFE007B)
+    // mtsr SR5 = 0xA5A55A5A (RAM addr 5)
+    clear_wb_inputs(tb);
+    tb->wb_valid = 1; tb->wb_is_sys = 1; tb->wb_sys_op = SYS_MTSR;
+    tb->wb_sr_idx = 5; tb->wb_op_a = 0xA5A55A5Au;
+    tick(tb);
+    // Sync read SR5 (pre-fetch addr 5 on cycle T, read sys_rdata on cycle T+1)
+    clear_wb_inputs(tb); tb->wb_ram_raddr = 5; tick(tb);
+    clear_wb_inputs(tb); tb->wb_valid = 1; tb->wb_is_sys = 1; tb->wb_sys_op = SYS_MFSR; tb->wb_sr_idx = 5;
+    tb->eval();
+    if (tb->wb_sys_rdata != 0xA5A55A5Au) fail("Sync M10K SR5 readback mismatch");
+    // Sync read IBAT0U (addr 16)
+    clear_wb_inputs(tb); tb->wb_ram_raddr = 16; tick(tb);
+    if (wb_mfspr(tb, 528) != 0xFFFE1FFFu) fail("Sync M10K IBAT0U masked readback mismatch");
+    // Sync read DBAT0L (addr 25)
+    clear_wb_inputs(tb); tb->wb_ram_raddr = 25; tick(tb);
+    if (wb_mfspr(tb, 537) != 0xFFFE007Bu) fail("Sync M10K DBAT0L masked readback mismatch");
+    // Sync read SPRG0 (addr 32) and SPRG3 (addr 35)
+    clear_wb_inputs(tb); tb->wb_ram_raddr = 32; tick(tb);
+    if (wb_mfspr(tb, 272) != 0xCAFEBABEu) fail("Sync M10K SPRG0 readback mismatch");
+    clear_wb_inputs(tb); tb->wb_ram_raddr = 35; tick(tb);
+    if (wb_mfspr(tb, 275) != 0x12345678u) fail("Sync M10K SPRG3 readback mismatch");
+
+    std::printf("[PASS] ppc604_spr_pmu_wb: all 13 vectors, 604/604e SPRs, HID1, SE/BE trace, IABR/DABR, MCHK, active PMU, sync M10K SR/BAT/SPRG verified\n");
 }
 
 } // namespace

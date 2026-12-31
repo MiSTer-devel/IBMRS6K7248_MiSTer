@@ -125,6 +125,7 @@ localparam int MSR_FE0 = 11;
 localparam int MSR_SE  = 10;
 localparam int MSR_BE  = 9;
 localparam int MSR_FE1 = 8;
+localparam int MSR_IP  = 6;
 localparam int MSR_IR  = 5;
 localparam int MSR_DR  = 4;
 localparam int MSR_LE  = 0;
@@ -152,6 +153,7 @@ typedef struct packed {
 	logic        is_div;
 	logic        is_fpu;
 	logic        is_fsys;
+	logic        is_fast_unit; // ~is_mem & ~is_div & ~is_fpu & ~is_fsys (1-LUT is_ex_ready; severs FPU/DIV from IS/ID!)
 	logic        is_sys_raw;   // (~isi_fault & ~illegal & unit==SYS/NONE)
 	logic        is_mem;
 	logic        is_mem_rd;
@@ -374,9 +376,13 @@ logic [63:0] rf_hold_fa, rf_hold_fb, rf_hold_fc;
 // EX / D1A / D1B / D2 / WB pipeline stage valid FFs (reset) & payload FFs (reset-free, flush-free!)
 logic        ex_v, d1_v, d1b_v, d2_v, wb_v;
 ex_op_t      ex_q;
+localparam int PIPE_W = $bits(pipe_op_t);
 (* preserve *) logic [31:0] ex_alu_a_q, ex_alu_b_q;
 (* preserve *) logic        ex_alu_sh_reg_q;
 pipe_op_t    d1_q, d1b_q, d2_q, wb_q;
+logic [PIPE_W-1:0] d1b_vec_q, d2_vec_q;
+assign d1b_q = d1b_vec_q;
+assign d2_q  = d2_vec_q;
 // WB-only D2->WB latched fault/control FFs (not carried in D1A/D1B/D2!)
 logic        wb_store_alloc_q, wb_mem_exc_q, wb_mem_exc_align_q;
 logic [31:0] wb_mem_dar_q, wb_mem_dsisr_q;
@@ -389,16 +395,18 @@ logic [31:0] msr_fan_q;
 (* dont_merge *) logic hid0_ice_q, hid0_ilock_q, hid0_dce_q, hid0_dlock_q;
 logic        fpscr_fex_q;
 
-// Registered one-hot writer masks & older-stage hazard flags for 3-LUT IS RAW interlock (0 decoders in IS!)
+// Registered one-hot writer masks & combined busy masks for 2-LUT IS RAW interlock (0 decoders in IS!)
 logic [32:0] ex_wr_gmask_q, ex_ld_gmask_q, d1_ld_gmask_q, d1b_ld_gmask_q, d2_ld_gmask_q, wb_all_gmask_q;
 logic [31:0] ex_wr_fmask_q, d1_ld_fmask_q, d1b_ld_fmask_q, d2_ld_fmask_q, wb_all_fmask_q;
-logic [32:0] older_gbusy_q;
-logic [31:0] older_fbusy_q;
+logic [32:0] all_gbusy_q;
+logic [31:0] all_fbusy_q;
 logic        older_sys_cr_q, older_xer_sys_q, older_fpscr_q, older_serial_q, older_nonempty_q;
 logic        pipe_was_busy_q, sb_or_ptw_busy_q, tlbsync_done_q;
 
-// Dedicated forwarding valid/index registers (D1/D1B/D2 read rd_val directly — 304 duplicate FFs eliminated!)
-logic        d1_fwd_v, d1b_fwd_v, d2_fwd_v, wb_fwd_v;
+// Dedicated forwarding valid/index registers (D1/D1B/D2 read rd_val directly; d1_fwd_v factored off u_dcache!)
+logic        d1_has_gpr_fwd_q;
+wire         d1_fwd_v = d1_v & d1_has_gpr_fwd_q;
+logic        d1b_fwd_v, d2_fwd_v, wb_fwd_v;
 logic [5:0]  d1_fwd_idx, d1b_fwd_idx, d2_fwd_idx, wb_fwd_idx;
 logic [31:0] wb_fwd_data;
 logic        d1_ffwd_v, d1b_ffwd_v, d2_ffwd_v;
@@ -407,6 +415,10 @@ logic        wb_fpr_fwd_v_q;
 // Registered WR (post-WB) commit, redirect, flush, SB commit, trace & phase-2 serialization
 wb_commit_t  wr_q;
 (* preserve *) logic wr_phase2_q;
+(* preserve, dont_merge *) logic       wr_rf_valid_q;
+(* preserve, dont_merge *) logic       wr_rf_gpr_we1_q;
+(* preserve, dont_merge *) logic       wr_rf_fpr_we_q;
+(* preserve, dont_merge *) logic [4:0] wr_rf_fpr_rd_q;
 (* dont_merge *) logic flush_pipe_q;
 (* dont_merge *) logic flush_fe_q;
 (* dont_merge *) logic flush_dc_q;
@@ -440,8 +452,9 @@ logic        d2_non_mem_v_q;
 (* dont_merge *) logic d2_non_mem_dc_q;
 logic [1:0]  lfs_st;
 
-// Registered PMU event pulses into u_spr_pmu_wb (severs EX/D2/L1D/IF -> PMU adders)
+// Registered PMU event pulses into u_spr_pmu_wb (2-stage local split severs u_dcache -> PMU!)
 logic [1:0]  pmu_ev_retired_q;
+logic        pmu_disp_mem_q, pmu_disp_nonmem_q;
 logic        pmu_ev_dispatched_q;
 logic        pmu_ev_l1i_miss_q;
 logic        pmu_ev_l1d_miss_q;
@@ -450,6 +463,7 @@ logic        pmu_ev_br_mispred_q;
 logic        pmu_ev_br_taken_q;
 logic        pmu_ev_itlb_miss_q;
 logic        pmu_ev_dtlb_miss_q;
+logic        pmu_stall_dc_q, pmu_stall_core_q;
 logic        pmu_ev_stall_q;
 logic        pmu_ev_fpu_comp_q;
 logic        pmu_ev_lwarx_q;
@@ -792,6 +806,14 @@ wire wb_br_redir     = wb_commit_fast & wb_q.last & wb_q.pc_miss;
 wire wb_redir_fast   = ~wb_spr_checkstop & ~wb_chkstop_w & (wb_mchk_exc_w | (wb_v_live_fast & (wb_any_abort_w | wb_post_exc_w | wb_refetch_or_br_q)));
 wire sb_commit_fast  = wb_v_ok_w & ~wb_any_abort_w & wb_store_alloc_q;
 wire wb_redir_now    = wb_spr_redir_valid | (wb_spr_commit_ok & wb_q.last & wb_q.pc_miss);
+// Fast 3-level redirect target (uses pure-FF wb_exc_fast/wb_q.is_rfi; severs wb_sys_op_q -> redir_pc_q[31:13]!)
+wire        wb_trace_mtmsr_w = wb_v_ok_w & ~wb_any_abort_w & wb_trace_cond_w & wb_q.is_mtmsr;
+wire        wb_exc_ip_w      = wb_trace_mtmsr_w ? wb_q.aux32[MSR_IP] : wb_msr[MSR_IP];
+wire [31:0] wb_redir_pc_fast = {
+	wb_exc_fast ? {12{wb_exc_ip_w}} : (wb_q.is_rfi ? wb_srr0[31:20] : wb_q.next_pc[31:20]),
+	wb_exc_fast ? 7'd0              : (wb_q.is_rfi ? wb_srr0[19:13] : wb_q.next_pc[19:13]),
+	wb_exc_fast ? wb_spr_exc_vector : (wb_q.is_rfi ? {wb_srr0[12:2], 2'b00} : wb_q.next_pc[12:0])
+};
 
 // =========================================================================
 // 2-Master L1 -> L2 Memory Arbiter (Priority 1: L1D, Priority 2: L1I)
@@ -1078,8 +1100,10 @@ wire [63:0] is_fop_c   = d1_fhit_c ? d1_q.rd_val : d1b_fhit_c ? d1b_q.rd_val : d
 
 // ---- Special-Register Forwarding (Nibble-first 4-bit CR bypass + XER[CA/SO], LR, CTR) ----
 // Selecting the single target CR field before stage bypass cuts 2 LUT levels AND ~80 ALMs!
-wire [2:0] is_br_fld   = is_br_bi[4:2];
-wire [1:0] is_br_bit   = 2'd3 - is_br_bi[1:0];
+// When is_pre_exc==1 the branch is killed in EX, so sever is_pre_exc from CR bit lookup!
+wire [4:0] is_cr_bi_fast = (is_pkt.cf & ~msr_trace) ? is_pkt.cf_bi : is_dec.bi;
+wire [2:0] is_br_fld     = is_cr_bi_fast[4:2];
+wire [1:0] is_br_bit     = 2'd3 - is_cr_bi_fast[1:0];
 wire       is_cr_d1_h  = d1_v  & d1_q.cr_we  & (d1_q.cr_fld  == is_br_fld);
 wire       is_cr_d1b_h = d1b_v & d1b_q.cr_we & (d1b_q.cr_fld == is_br_fld);
 wire       is_cr_d2_h  = d2_v  & d2_q.cr_we  & (d2_q.cr_fld  == is_br_fld);
@@ -1125,18 +1149,23 @@ wire [31:0] is_ctr_in  = (d1_v  & d1_q.ctr_we)  ? d1_q.aux32  :
                          (d2_v  & d2_q.ctr_we)  ? d2_q.aux32  :
                          (wb_v  & wb_q.ctr_we)  ? wb_q.aux32  : wb_ctr;
 
-// ---- Ultra-Flat 3-LUT IS RAW + Hazard Tree (2 registers per LUT6 using registered older_*busy_q!) ----
-logic [15:0] raw_gpr_pair;
-logic [15:0] raw_fpr_pair;
+// ---- Ultra-Flat 3-LUT IS RAW + Hazard Tree (3 registers per LUT6 using pre-combined all_*busy_q!) ----
+logic [10:0] raw_gpr_tri;
+logic [10:0] raw_fpr_tri;
 always_comb begin
-	for (int p = 0; p < 16; p++) begin
-		raw_gpr_pair[p] = (is_gpr_need_q[2*p]   & (ex_wr_gmask_q[2*p]   | older_gbusy_q[2*p])) |
-		                  (is_gpr_need_q[2*p+1] & (ex_wr_gmask_q[2*p+1] | older_gbusy_q[2*p+1]));
-		raw_fpr_pair[p] = (is_fpr_need_q[2*p]   & (ex_wr_fmask_q[2*p]   | older_fbusy_q[2*p])) |
-		                  (is_fpr_need_q[2*p+1] & (ex_wr_fmask_q[2*p+1] | older_fbusy_q[2*p+1]));
+	for (int p = 0; p < 11; p++) begin
+		raw_gpr_tri[p] = (is_gpr_need_q[3*p]   & all_gbusy_q[3*p])   |
+		                 (is_gpr_need_q[3*p+1] & all_gbusy_q[3*p+1]) |
+		                 (is_gpr_need_q[3*p+2] & all_gbusy_q[3*p+2]);
 	end
+	for (int p = 0; p < 10; p++) begin
+		raw_fpr_tri[p] = (is_fpr_need_q[3*p]   & all_fbusy_q[3*p])   |
+		                 (is_fpr_need_q[3*p+1] & all_fbusy_q[3*p+1]) |
+		                 (is_fpr_need_q[3*p+2] & all_fbusy_q[3*p+2]);
+	end
+	raw_fpr_tri[10] = (is_fpr_need_q[30] & all_fbusy_q[30]) |
+	                  (is_fpr_need_q[31] & all_fbusy_q[31]);
 end
-wire raw_gpr_32 = is_gpr_need_q[32] & (ex_wr_gmask_q[32] | older_gbusy_q[32]);
 
 wire raw_spec_a = ex_v & ((is_rd_cr_q & ex_q.cr_we) | (is_rd_ca_q & ex_q.ca_we));
 wire raw_spec_b = ex_v & ((is_rd_so_q & ex_q.ov_we) | (is_rd_lr_q & ex_q.lr_we));
@@ -1159,16 +1188,13 @@ wire is_wait_serial   = pipe_has_serial |
                                             (is_tlbsync_raw_q & ~msr_fan_q[MSR_PR] & ~tlbsync_done_q)));
 wire is_wait_haz      = is_wait_cr | is_wait_xer | is_wait_fpscr | is_wait_serial;
 
-// Ultra-flat 3-level balanced IS unblock tree (6 parallel LUT6s -> 1 LUT6 is_raw_ok -> 1 LUT is_adv!)
-wire is_blk0   = |raw_gpr_pair[5:0];
-wire is_blk1   = |raw_gpr_pair[11:6];
-wire is_blk2   = (|raw_gpr_pair[15:12]) | raw_gpr_32 | raw_fpr_pair[0];
-wire is_blk3   = |raw_fpr_pair[6:1];
-wire is_blk4   = |raw_fpr_pair[12:7];
-wire is_blk5   = |raw_fpr_pair[15:13];
-wire is_raw_ok = ~(is_blk0 | is_blk1 | is_blk2 | is_blk3 | is_blk4 | is_blk5);
+// Ultra-flat 3-level balanced IS unblock tree (22 tri-bits -> 4 LUT6s -> single 6-input LUT6 for is_ready_go & is_adv!)
+wire is_blk0   = |raw_gpr_tri[5:0];
+wire is_blk1   = (|raw_gpr_tri[10:6]) | raw_fpr_tri[0];
+wire is_blk2   = |raw_fpr_tri[6:1];
+wire is_blk3   = |raw_fpr_tri[10:7];
 wire is_go_hi  = ~(is_wait_haz | raw_spec_ex | flush_pipe_q);
-wire is_ready_go = is_v & is_raw_ok & is_go_hi;
+wire is_ready_go = is_v & is_go_hi & ~(is_blk0 | is_blk1 | is_blk2 | is_blk3);
 
 // Assemble registered EX packet (IS -> EX)
 ex_op_t is_to_ex_pkt;
@@ -1187,6 +1213,7 @@ always_comb begin
 	is_to_ex_pkt.is_div        = ~is_pre_exc & is_is_div;
 	is_to_ex_pkt.is_fpu        = ~is_pre_exc & is_is_fpu;
 	is_to_ex_pkt.is_fsys       = ~is_pre_exc & is_is_fsys;
+	is_to_ex_pkt.is_fast_unit  = is_pre_exc | ~(is_is_mem | is_is_div | is_is_fpu | is_is_fsys);
 	is_to_ex_pkt.is_sys_raw    = ~is_pkt.isi_fault & ~is_pkt.illegal & is_is_sys;
 	is_to_ex_pkt.is_mem        = ~is_pre_exc & is_is_mem;
 	is_to_ex_pkt.is_mem_rd     = ~is_pre_exc & is_dec.mem_rd;
@@ -1500,7 +1527,7 @@ wire wb_stall_fast    = wb_stall_fast_q;
 assign lfs_valid_i = wb_lfs_fpu_q & wb_lfs_is_den & (lfs_st == 2'd0) & ~flush_ex_q;
 assign lfs_word_i  = wb_q.rd_val[31:0];
 
-// D2 / D1B / D1A / EX / IS advance controls (pure-FF d1_fast_free severs u_dcache D2->EX loop!)
+// D2 / D1B / D1A / EX / IS advance controls (8-bank replicated 1-LUT D1B/D2 ENAs -> <=53 FFs per LUT!)
 wire d2_wb_blk        = d2_v & wb_stall_fast;
 wire d2_mem_wait      = d2_is_mem_v_q & ~dc_d2_resp_valid;
 wire d2_slot_ready    = ~(d2_wb_blk | d2_mem_wait);
@@ -1508,6 +1535,15 @@ wire d2_advance       = d2_v & d2_slot_ready & ~flush_pipe_q;
 wire d1b_slot_ready   = ~d1b_v | d2_slot_ready;
 wire d1_slot_ready    = ~d1_v  | d1b_slot_ready;
 wire d1_advance       = d1_v & d1b_slot_ready & ~flush_pipe_q;
+
+(* keep = 1 *) logic [7:0] d2_en_b;
+(* keep = 1 *) logic [7:0] d1b_en_b;
+always_comb begin
+	for (int b = 0; b < 8; b++) begin
+		d2_en_b[b]  = ~((d2_v & wb_stall_fast_q) | (d2_is_mem_v_q & ~dc_d2_resp_valid));
+		d1b_en_b[b] = ~d1b_v | ~((d2_v & wb_stall_fast_q) | (d2_is_mem_v_q & ~dc_d2_resp_valid));
+	end
+end
 
 // Flat parallel multi-cycle unit busy check (ex_q.pre_exc already clears is_mul/div/fpu/fsys in IS!)
 wire ex_unit_busy     = (ex_q.is_mul  & (mul_st != 2'd2)) |
@@ -1522,11 +1558,12 @@ wire ex_mem_leave     = ex_v &  ex_q.is_mem & dc_ex_ready  & d1_fast_free & ~flu
 wire ex_non_mem_leave = ex_v & ~ex_q.is_mem & ex_unit_done & d1_fast_free & ~flush_pipe_q;
 wire ex_can_leave     = ex_mem_leave | ex_non_mem_leave;
 
-// Pure-FF IS->EX admission: completely severs u_dcache (dc_ex_ready/dc_d2_resp_valid) from IS/is_pkt/ex_q payload!
-wire is_ex_ready      = ~ex_v | ex_non_mem_leave;
-wire is_ctl_ok        = is_ex_ready & is_go_hi;
-wire is_can_leave     = is_v & is_raw_ok & is_ctl_ok;
-wire is_adv           = ~is_v | (is_raw_ok & is_ctl_ok);
+// Pure-FF IS->EX admission: severs u_dcache, u_fpu_wrap, AND u_div_r4 from IS/is_pkt/ex_q/u_id_rf!
+// Factored ex_fast_ok cuts 2 LUT levels off d2_v/d1b_v -> is_ctl_ok -> is_adv -> u_id_rf!
+wire ex_fast_ok       = ~ex_v | (ex_q.is_fast_unit & (~ex_q.is_mul | mul_st[1]) & ~flush_pipe_q);
+wire is_ex_ready      = ex_fast_ok & (~ex_v | d1_fast_free);
+wire is_ctl_ok        = is_go_hi & ex_fast_ok & (~ex_v | d1_fast_free);
+wire is_adv           = ~is_v | (is_ctl_ok & ~(is_blk0 | is_blk1 | is_blk2 | is_blk3));
 assign ex_ready_to_rf = is_adv;
 
 // Fast 1-LUT clear for d1_v/d1_fwd_v when ~d1_fast_free (cuts 2 LUTs off u_dcache -> d1_fwd_v!)
@@ -1762,6 +1799,12 @@ wire [4:0]  wb_br_bo_w     = (wb_q.insn[31:26] == 6'd18) ? 5'b10100 :
                              (wb_q.orig_br == 2'(BR_CTR)) ? (wb_q.insn[25:21] | 5'b00100) :
                                                             wb_q.insn[25:21];
 
+// D2 pre-fetch read address for single 64x32 sync-read SDP M10K in u_spr_pmu_wb (0..15 SR, 16..31 BAT, 32..35 SPRG)
+wire [9:0]  d2_spr_w       = {d2_q.insn[15:11], d2_q.insn[20:16]};
+wire [5:0]  d2_ram_raddr   = (d2_q.sys_op == 5'(SYS_MFSR)) ? {2'b00, d2_q.sr_idx} :
+                             (d2_spr_w[9:4] == 6'b100001)  ? {2'b01, d2_spr_w[3:0]} :
+                                                             {4'b1000, d2_spr_w[1:0]};
+
 ppc604_spr_pmu_wb u_spr_pmu_wb (
 	.clk               (clk),
 	.reset             (reset),
@@ -1789,6 +1832,7 @@ ppc604_spr_pmu_wb u_spr_pmu_wb (
 	.wb_crbb           (wb_q.insn[15:11]),
 	.wb_crtt           (wb_q.insn[9:6]),
 	.wb_sr_idx         (wb_q.sr_idx),
+	.wb_ram_raddr      (d2_ram_raddr),
 	.wb_op_a           (wb_q.aux32),
 	.wb_op_b           (wb_q.aux32),
 	.wb_stwcx_ok       (stwcx_ok_q),
@@ -1901,16 +1945,16 @@ ppc604_spr_pmu_wb u_spr_pmu_wb (
 	.pmu_irq_pending   (wb_pmu_irq_pending)
 );
 
-// Registered WR -> RF commit packet (0-LUT data/index directly from wr_q; wr_q.gpr_rd1/wdata1 hold on wb_gpr_stall!)
-assign wb_to_rf.valid      = wr_phase2_q | wr_q.valid;
+// Registered WR -> RF commit packet (dedicated u_id_rf shadow FFs cut cross-chip wr_q -> u_id_rf FPR bypass!)
+assign wb_to_rf.valid      = wr_rf_valid_q;
 assign wb_to_rf.gpr_we0    = wr_q.gpr_we0;
 assign wb_to_rf.gpr_rd0    = wr_q.gpr_rd0;
 assign wb_to_rf.gpr_wdata0 = wr_q.gpr_wdata0;
-assign wb_to_rf.gpr_we1    = wr_phase2_q | wr_q.gpr_we1;
+assign wb_to_rf.gpr_we1    = wr_rf_gpr_we1_q;
 assign wb_to_rf.gpr_rd1    = wr_q.gpr_rd1;
 assign wb_to_rf.gpr_wdata1 = wr_q.gpr_wdata1;
-assign wb_to_rf.fpr_we     = wr_q.fpr_we;
-assign wb_to_rf.fpr_rd     = wr_q.fpr_rd;
+assign wb_to_rf.fpr_we     = wr_rf_fpr_we_q;
+assign wb_to_rf.fpr_rd     = wr_rf_fpr_rd_q;
 assign wb_to_rf.fpr_wdata  = wr_q.fpr_wdata;
 
 // =========================================================================
@@ -2126,18 +2170,27 @@ wire d2_next_sp_dual_w = d2_q.is_mem & ~dc_d2_exc_valid & d2_q.rd_we & ~d2_q.rd_
                          d2_q.upd_we & (d2_q.rd[0] == d2_q.upd_ra[0]) &
                          (d2_q.rd[5:1] != d2_q.upd_ra[5:1]);
 
+pipe_op_t d1_to_d1b_w;
+always_comb begin
+	d1_to_d1b_w              = d1_q;
+	d1_to_d1b_w.rd_val[31:0] = d1_rd_val_lo;
+	d1_to_d1b_w.cr_val       = d1_cr_val_eff;
+end
+wire [PIPE_W-1:0] d1_to_d1b_vec = d1_to_d1b_w;
+
 // =========================================================================
 // Reset-Free, Flush-Free Data-Path Payload Registers
 // Zero reset/flush fanout; zero dc_d2_resp_valid on WB/D1A/EX payloads!
 // Every register below is strictly qualified by a reset valid FF.
 // =========================================================================
 always_ff @(posedge clk) begin
-	redir_pc_q        <= wb_spr_redir_pc;
+	redir_pc_q        <= wb_redir_pc_fast;
 	trace_last_q      <= wb_q.last;
 	trace_pc_q        <= wb_q.pc;
 	trace_insn_q      <= wb_q.insn;
 	trace_fold_q      <= wb_q.fold | wb_q.cf;
 	trace_fold_insn_q <= wb_fold_insn_w;
+	wr_rf_fpr_rd_q    <= wb_q.rd[4:0];
 
 	if ((fsys_st == 2'd2) & fsys_resp_valid) begin
 		fsys_fpscr_hold_q <= fsys_fpscr_out;
@@ -2178,27 +2231,36 @@ always_ff @(posedge clk) begin
 	if (d2_advance & ~wb_lfs_pend_q & d2_q.is_mem & d2_q.is_stwcx & ~dc_d2_exc_valid)
 		stwcx_ok_q <= dc_d2_stwcx_ok;
 
-	// D1B -> D2 payload & load masks (only d2_slot_ready; ZERO d1b_v / flush / reset!)
-	if (d2_slot_ready) begin
-		d2_q          <= d1b_q;
+	// D1B -> D2 payload & load masks (8-bank replicated 4-input ENA -> <=53 FFs per LUT!)
+	if (d2_en_b[0]) d2_vec_q[52:0]         <= d1b_vec_q[52:0];
+	if (d2_en_b[1]) d2_vec_q[105:53]       <= d1b_vec_q[105:53];
+	if (d2_en_b[2]) d2_vec_q[158:106]      <= d1b_vec_q[158:106];
+	if (d2_en_b[3]) d2_vec_q[211:159]      <= d1b_vec_q[211:159];
+	if (d2_en_b[4]) d2_vec_q[264:212]      <= d1b_vec_q[264:212];
+	if (d2_en_b[5]) d2_vec_q[PIPE_W-1:265] <= d1b_vec_q[PIPE_W-1:265];
+	if (d2_en_b[6]) begin
 		d2_ld_gmask_q <= d1b_ld_gmask_q;
-		d2_ld_fmask_q <= d1b_ld_fmask_q;
 		d2_fwd_idx    <= d1b_fwd_idx;
 	end
+	if (d2_en_b[7]) d2_ld_fmask_q <= d1b_ld_fmask_q;
 
-	// D1A -> D1B payload & load masks (only d1b_slot_ready; ZERO d1_v / flush / reset!)
-	if (d1b_slot_ready) begin
-		d1b_q              <= d1_q;
-		d1b_q.rd_val[31:0] <= d1_rd_val_lo;
-		d1b_q.cr_val       <= d1_cr_val_eff;
-		d1b_ld_gmask_q     <= d1_ld_gmask_q;
-		d1b_ld_fmask_q     <= d1_ld_fmask_q;
-		d1b_fwd_idx        <= d1_fwd_idx;
+	// D1A -> D1B payload & load masks (8-bank replicated 5-input ENA -> <=53 FFs per LUT!)
+	if (d1b_en_b[0]) d1b_vec_q[52:0]         <= d1_to_d1b_vec[52:0];
+	if (d1b_en_b[1]) d1b_vec_q[105:53]       <= d1_to_d1b_vec[105:53];
+	if (d1b_en_b[2]) d1b_vec_q[158:106]      <= d1_to_d1b_vec[158:106];
+	if (d1b_en_b[3]) d1b_vec_q[211:159]      <= d1_to_d1b_vec[211:159];
+	if (d1b_en_b[4]) d1b_vec_q[264:212]      <= d1_to_d1b_vec[264:212];
+	if (d1b_en_b[5]) d1b_vec_q[PIPE_W-1:265] <= d1_to_d1b_vec[PIPE_W-1:265];
+	if (d1b_en_b[6]) begin
+		d1b_ld_gmask_q <= d1_ld_gmask_q;
+		d1b_fwd_idx    <= d1_fwd_idx;
 	end
+	if (d1b_en_b[7]) d1b_ld_fmask_q <= d1_ld_fmask_q;
 
 	// EX -> D1A payload, ALU results & load masks (pure-FF d1_fast_free; ZERO dc_ex_ready / dc_d2_resp_valid / flush / reset!)
 	if (d1_fast_free) begin
 		d1_q             <= ex_out_pkt;
+		d1_has_gpr_fwd_q <= ex_q.has_gpr_fwd;
 		d1_ld_gmask_q    <= ex_ld_gmask_q;
 		d1_ld_fmask_q    <= (ex_q.is_mem_rd | ex_q.is_mffs) ? ex_wr_fmask_q : 32'd0;
 		d1_alu_res_q     <= alu_result;
@@ -2279,8 +2341,8 @@ always_ff @(posedge clk) begin
 		fpscr_fex_q         <= 1'b0;
 		ex_wr_gmask_q       <= 33'd0;
 		ex_wr_fmask_q       <= 32'd0;
-		older_gbusy_q       <= 33'd0;
-		older_fbusy_q       <= 32'd0;
+		all_gbusy_q         <= 33'd0;
+		all_fbusy_q         <= 32'd0;
 		older_sys_cr_q      <= 1'b0;
 		older_xer_sys_q     <= 1'b0;
 		older_fpscr_q       <= 1'b0;
@@ -2289,7 +2351,6 @@ always_ff @(posedge clk) begin
 		pipe_was_busy_q     <= 1'b0;
 		sb_or_ptw_busy_q    <= 1'b0;
 		tlbsync_done_q      <= 1'b1;
-		d1_fwd_v            <= 1'b0;
 		d1b_fwd_v           <= 1'b0;
 		d2_fwd_v            <= 1'b0;
 		d1_ffwd_v           <= 1'b0;
@@ -2302,6 +2363,9 @@ always_ff @(posedge clk) begin
 		wr_q.gpr_we1        <= 1'b0;
 		wr_q.fpr_we         <= 1'b0;
 		wr_phase2_q         <= 1'b0;
+		wr_rf_valid_q       <= 1'b0;
+		wr_rf_gpr_we1_q     <= 1'b0;
+		wr_rf_fpr_we_q      <= 1'b0;
 		flush_pipe_q        <= 1'b0;
 		flush_fe_q          <= 1'b0;
 		flush_dc_q          <= 1'b0;
@@ -2332,6 +2396,8 @@ always_ff @(posedge clk) begin
 		fpu_st              <= 1'b0;
 		fsys_st             <= 2'd0;
 		pmu_ev_retired_q    <= 2'd0;
+		pmu_disp_mem_q      <= 1'b0;
+		pmu_disp_nonmem_q   <= 1'b0;
 		pmu_ev_dispatched_q <= 1'b0;
 		pmu_ev_l1i_miss_q   <= 1'b0;
 		pmu_ev_l1d_miss_q   <= 1'b0;
@@ -2340,6 +2406,8 @@ always_ff @(posedge clk) begin
 		pmu_ev_br_taken_q   <= 1'b0;
 		pmu_ev_itlb_miss_q  <= 1'b0;
 		pmu_ev_dtlb_miss_q  <= 1'b0;
+		pmu_stall_dc_q      <= 1'b0;
+		pmu_stall_core_q    <= 1'b0;
 		pmu_ev_stall_q      <= 1'b0;
 		pmu_ev_fpu_comp_q   <= 1'b0;
 		pmu_ev_lwarx_q      <= 1'b0;
@@ -2361,9 +2429,11 @@ always_ff @(posedge clk) begin
 		hid0_dlock_q     <= wb_hid0[12];
 		fpscr_fex_q      <= wb_fpscr[30];
 
-		// Registered PMU event pulses into u_spr_pmu_wb (uses 2-level wb_commit_fast!)
+		// Registered PMU event pulses into u_spr_pmu_wb (2-stage local split severs u_dcache -> PMU!)
 		pmu_ev_retired_q    <= (wb_commit_fast & wb_q.last) ? ((wb_q.fold | wb_q.cf) ? 2'd2 : 2'd1) : 2'd0;
-		pmu_ev_dispatched_q <= ex_can_leave;
+		pmu_disp_mem_q      <= ex_mem_leave;
+		pmu_disp_nonmem_q   <= ex_non_mem_leave;
+		pmu_ev_dispatched_q <= pmu_disp_mem_q | pmu_disp_nonmem_q;
 		pmu_ev_l1i_miss_q   <= pmu_ic_miss;
 		pmu_ev_l1d_miss_q   <= pmu_l1d_miss;
 		pmu_ev_l2_miss_q    <= pmu_l2_miss;
@@ -2371,8 +2441,10 @@ always_ff @(posedge clk) begin
 		pmu_ev_br_taken_q   <= wb_commit_fast & wb_q.last & wb_q.br_taken;
 		pmu_ev_itlb_miss_q  <= pmu_itlb_miss;
 		pmu_ev_dtlb_miss_q  <= pmu_dtlb_miss;
-		pmu_ev_stall_q      <= pmu_hazard_stall | pmu_dcache_stall |
-		                       (ex_v & ~ex_can_leave) | ~is_adv;
+		pmu_stall_dc_q      <= pmu_dcache_stall | (ex_v & ex_q.is_mem & ~dc_ex_ready);
+		pmu_stall_core_q    <= pmu_hazard_stall | (ex_v & ~ex_q.is_mem & ~ex_non_mem_leave) |
+		                       (ex_v & ex_q.is_mem & (~d1_fast_free | flush_pipe_q)) | ~is_adv;
+		pmu_ev_stall_q      <= pmu_stall_dc_q | pmu_stall_core_q;
 		pmu_ev_fpu_comp_q   <= wb_commit_fast & wb_q.is_fpu;
 		pmu_ev_lwarx_q      <= wb_commit_fast & wb_q.is_lwarx;
 
@@ -2402,12 +2474,18 @@ always_ff @(posedge clk) begin
 		wr_q.fpr_rd         <= wb_q.rd[4:0];
 		wr_q.fpr_wdata      <= wb_fpr_val_direct;
 
-		older_gbusy_q       <= flush_pipe_q ? 33'd0 :
-		                       (({33{ex_v}} & ex_ld_gmask_q) | ({33{d1_v}} & d1_ld_gmask_q) |
+		wr_rf_valid_q       <= wb_commit_fast | wb_gpr_stall;
+		wr_rf_gpr_we1_q     <= (wb_commit_fast & wb_q.upd_we) | wb_gpr_stall;
+		wr_rf_fpr_we_q      <= wb_commit_fast & wb_q.rd_we & wb_q.rd_is_fp;
+
+		all_gbusy_q         <= flush_pipe_q ? 33'd0 :
+		                       ((is_ex_ready ? (is_ready_go ? is_ex_gmask_w : 33'd0) : ex_wr_gmask_q) |
+		                        ({33{ex_v}} & ex_ld_gmask_q) | ({33{d1_v}} & d1_ld_gmask_q) |
 		                        ({33{d1b_v}} & d1b_ld_gmask_q) | ({33{d2_v}} & d2_ld_gmask_q) |
 		                        ({33{wb_v}} & wb_all_gmask_q));
-		older_fbusy_q       <= flush_pipe_q ? 32'd0 :
-		                       (({32{ex_is_fld_w}} & ex_wr_fmask_q) | ({32{d1_v}} & d1_ld_fmask_q) |
+		all_fbusy_q         <= flush_pipe_q ? 32'd0 :
+		                       ((is_ex_ready ? (is_ready_go ? is_ex_fmask_w : 32'd0) : ex_wr_fmask_q) |
+		                        ({32{ex_is_fld_w}} & ex_wr_fmask_q) | ({32{d1_v}} & d1_ld_fmask_q) |
 		                        ({32{d1b_v}} & d1b_ld_fmask_q) | ({32{d2_v}} & d2_ld_fmask_q) |
 		                        ({32{wb_v}} & wb_all_fmask_q));
 		older_sys_cr_q      <= next_older_syscr;
@@ -2473,7 +2551,6 @@ always_ff @(posedge clk) begin
 			wb_valid_dc_q   <= 1'b0;
 			ex_wr_gmask_q   <= 33'd0;
 			ex_wr_fmask_q   <= 32'd0;
-			d1_fwd_v        <= 1'b0;
 			d1b_fwd_v       <= 1'b0;
 			d2_fwd_v        <= 1'b0;
 			d1_ffwd_v       <= 1'b0;
@@ -2578,14 +2655,12 @@ always_ff @(posedge clk) begin
 			d1b_fwd_v       <= d1b_slot_ready ? d1_fwd_v  : d1b_fwd_v;
 			d1b_ffwd_v      <= d1b_slot_ready ? d1_ffwd_v : d1b_ffwd_v;
 
-			// EX -> D1A valid/fwd FFs (d1_q payload & load masks load on pure-FF d1_fast_free above!)
+			// EX -> D1A valid/fwd FFs (d1_q payload, d1_has_gpr_fwd_q & load masks load on pure-FF d1_fast_free above!)
 			if (d1_fast_free) begin
 				d1_v      <= ex_can_leave;
-				d1_fwd_v  <= ex_can_leave & ex_q.has_gpr_fwd;
 				d1_ffwd_v <= ex_non_mem_leave & ex_out_pkt.rd_we & ex_out_pkt.rd_is_fp & ~ex_out_pkt.is_mem_rd & ~ex_out_pkt.is_mffs;
 			end else if (d1_stall_clr) begin
 				d1_v      <= 1'b0;
-				d1_fwd_v  <= 1'b0;
 				d1_ffwd_v <= 1'b0;
 			end
 
@@ -2750,6 +2825,9 @@ always_ff @(posedge clk) begin
 			$fatal(1, "ppc604_core: d1_stall_clr mismatch when ~d1_fast_free");
 		if (wb_spr_bat_we & wb_spr_sr_we)
 			$fatal(1, "ppc604_core: simultaneous bat_we and sr_we");
+		if ((wb_spr_v_q & ~flush_spr_q) & d2_v & wb_q.is_sys &
+		    (((wb_sys_op_q == 5'(SYS_MTSPR)) & wb_spr_idx_q[4]) | (wb_sys_op_q == 5'(SYS_MTSR))))
+			$fatal(1, "ppc604_core: non-empty D2 behind serializing mtsprg/mtbat/mtsr (M10K RDW safety)");
 		if (is_v & is_dec.rc_rd & (is_dec.frb_rd | is_is_fpu | is_is_fsys | is_dec.mem_fp))
 			$fatal(1, "ppc604_core: rc_rd overlapped frb_rd/fpu/fsys/mem_fp pc=%08x insn=%08x", is_pkt.pc, is_pkt.insn);
 		if (is_v & (is_dec.upd | is_dec.rd_wr) & (is_dec.cop == CK_ZERO))
@@ -2781,6 +2859,9 @@ always_ff @(posedge clk) begin
 		if (wb_redir_fast != wb_redir_now)
 			$fatal(1, "ppc604_core: wb_redir_fast (%b) != wb_redir_now (%b) pc=%08x insn=%08x",
 			       wb_redir_fast, wb_redir_now, wb_q.pc, wb_q.insn);
+		if ((wb_redir_fast | (wb_commit_fast & wb_q.last)) & (wb_redir_pc_fast != wb_spr_redir_pc))
+			$fatal(1, "ppc604_core: wb_redir_pc_fast (%08x) != wb_spr_redir_pc (%08x) pc=%08x insn=%08x",
+			       wb_redir_pc_fast, wb_spr_redir_pc, wb_q.pc, wb_q.insn);
 		if (sb_commit_fast != wb_spr_sb_commit)
 			$fatal(1, "ppc604_core: sb_commit_fast (%b) != wb_spr_sb_commit (%b) pc=%08x insn=%08x",
 			       sb_commit_fast, wb_spr_sb_commit, wb_q.pc, wb_q.insn);
@@ -2801,10 +2882,13 @@ always_ff @(posedge clk) begin
 			       sim_dc_inflight, d1_v & d1_q.is_mem, d1b_v & d1b_q.is_mem, d2_v & d2_q.is_mem);
 		if (wr_q.valid & wr_phase2_q)
 			$fatal(1, "ppc604_core: wr_q.valid overlapped with wr_phase2_q");
-		if (((({33{d1_v}} & d1_ld_gmask_q) | ({33{d1b_v}} & d1b_ld_gmask_q) | ({33{d2_v}} & d2_ld_gmask_q) | sim_wr_all_gmask_q) & ~older_gbusy_q) != 33'd0)
-			$fatal(1, "ppc604_core: older_gbusy_q missed active writer");
-		if (((({32{d1_v}} & d1_ld_fmask_q) | ({32{d1b_v}} & d1b_ld_fmask_q) | ({32{d2_v}} & d2_ld_fmask_q) | sim_wr_all_fmask_q) & ~older_fbusy_q) != 32'd0)
-			$fatal(1, "ppc604_core: older_fbusy_q missed active writer");
+		if ((wr_rf_valid_q != (wr_phase2_q | wr_q.valid)) | (wr_rf_gpr_we1_q != (wr_phase2_q | wr_q.gpr_we1)) |
+		    (wr_rf_fpr_we_q != wr_q.fpr_we) | (wr_q.fpr_we & (wr_rf_fpr_rd_q != wr_q.fpr_rd)))
+			$fatal(1, "ppc604_core: wr_rf_* shadow diverged from wr_q");
+		if (((({33{ex_v}} & ex_wr_gmask_q) | ({33{d1_v}} & d1_ld_gmask_q) | ({33{d1b_v}} & d1b_ld_gmask_q) | ({33{d2_v}} & d2_ld_gmask_q) | sim_wr_all_gmask_q) & ~all_gbusy_q) != 33'd0)
+			$fatal(1, "ppc604_core: all_gbusy_q missed active writer");
+		if (((({32{ex_v}} & ex_wr_fmask_q) | ({32{d1_v}} & d1_ld_fmask_q) | ({32{d1b_v}} & d1b_ld_fmask_q) | ({32{d2_v}} & d2_ld_fmask_q) | sim_wr_all_fmask_q) & ~all_fbusy_q) != 32'd0)
+			$fatal(1, "ppc604_core: all_fbusy_q missed active writer");
 		if (ex_v & is_ex_ready & ~ex_can_leave)
 			$fatal(1, "ppc604_core: is_ex_ready asserted while ex_q stalled");
 		if (ex_can_leave & ~d1_slot_ready)
