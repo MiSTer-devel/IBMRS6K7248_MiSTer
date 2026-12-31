@@ -538,9 +538,12 @@ logic [3:0]  ic_mem_be;
 logic [255:0] ic_mem_wdata;
 logic        mem_active_q, mem_owner_q;
 (* dont_merge *) logic mem_active_dc_q, mem_owner_dc_q;
-logic        dc_snoop_req, dc_snoop_ack;
+logic        dc_snoop_req, dc_snoop_we, dc_snoop_ack;
+logic [31:5] dc_snoop_addr;
 logic        ic_snoop_req, ic_snoop_ack;
 logic        snp_dc_done_q, snp_ic_done_q;
+logic [1:0]  ic_snp_st_q;
+logic [31:5] ic_snp_addr_q;
 
 // EX multi-cycle unit FSMs & unit wires
 logic [1:0]  mul_st;
@@ -817,13 +820,24 @@ wire [31:0] wb_redir_pc_fast = {
 
 // =========================================================================
 // 2-Master L1 -> L2 Memory Arbiter (Priority 1: L1D, Priority 2: L1I)
+// + Unconditional L1I-Miss -> L1D Clean-Push Snoop (Both 604 & 604e Modes)
 // =========================================================================
-wire mem_grant_d = mem_active_q ?  mem_owner_q : dc_mem_req;
-wire mem_grant_i = mem_active_q ? ~mem_owner_q : (~dc_mem_req & ic_mem_req);
+localparam logic [1:0] ICSNP_IDLE = 2'd0;
+localparam logic [1:0] ICSNP_WAIT = 2'd1;
+localparam logic [1:0] ICSNP_DONE = 2'd2;
 
-assign mem_req    = mem_grant_d ? dc_mem_req   : (mem_grant_i ? ic_mem_req   : 1'b0);
+wire ic_need_snp    = hid0_dce_q;
+wire ic_snp_wait    = (ic_snp_st_q == ICSNP_WAIT);
+wire ic_snp_match   = (ic_mem_addr[31:5] == ic_snp_addr_q);
+wire ic_mem_req_eff = ic_mem_req & ~ic_snp_wait &
+                      ((mem_active_q & ~mem_owner_q) | ~ic_need_snp | ((ic_snp_st_q == ICSNP_DONE) & ic_snp_match));
+
+wire mem_grant_d = mem_active_q ?  mem_owner_q : dc_mem_req;
+wire mem_grant_i = mem_active_q ? ~mem_owner_q : (~dc_mem_req & ic_mem_req_eff);
+
+assign mem_req    = mem_grant_d ? dc_mem_req   : (mem_grant_i ? ic_mem_req_eff : 1'b0);
 assign mem_we     = mem_grant_d & dc_mem_we;
-assign mem_line   = mem_grant_d ? dc_mem_line  : (mem_grant_i ? ic_mem_line  : 1'b0);
+assign mem_line   = mem_grant_d ? dc_mem_line  : (mem_grant_i ? ic_mem_line    : 1'b0);
 assign mem_dcbz   = mem_grant_d & dc_mem_dcbz;
 assign mem_addr   = mem_grant_d ? dc_mem_addr  : ic_mem_addr;
 assign mem_be     = mem_grant_d ? dc_mem_be    : ic_mem_be;
@@ -831,7 +845,7 @@ assign mem_be     = mem_grant_d ? dc_mem_be    : ic_mem_be;
 assign mem_wdata  = dc_mem_wdata;
 // Dedicated local arbiter copies for u_dcache (cuts cross-chip mem_owner_q -> sb_count IC!)
 assign dc_mem_ack = (mem_active_dc_q ? mem_owner_dc_q : dc_mem_req) & mem_ack;
-assign ic_mem_ack = (mem_active_q    ? ~mem_owner_q   : (~dc_mem_req & ic_mem_req)) & mem_ack;
+assign ic_mem_ack = (mem_active_q    ? ~mem_owner_q   : (~dc_mem_req & ic_mem_req_eff)) & mem_ack;
 
 always_ff @(posedge clk) begin
 	if (reset) begin
@@ -840,7 +854,7 @@ always_ff @(posedge clk) begin
 		mem_active_dc_q <= 1'b0;
 		mem_owner_dc_q  <= 1'b1;
 	end else if (~mem_active_q) begin
-		if ((dc_mem_req | ic_mem_req) & ~mem_ack) begin
+		if ((dc_mem_req | ic_mem_req_eff) & ~mem_ack) begin
 			mem_active_q    <= 1'b1;
 			mem_owner_q     <= dc_mem_req;
 			mem_active_dc_q <= 1'b1;
@@ -853,11 +867,14 @@ always_ff @(posedge clk) begin
 end
 
 // =========================================================================
-// Dual-Cache L1D + L1I External Snoop Coordinator (Deadlock-Free with icbi)
+// Dual-Cache L1D + L1I External & L1I-Miss Snoop Coordinator (Deadlock-Free)
 // =========================================================================
-assign dc_snoop_req   = snoop_req & ~snp_dc_done_q;
+wire ext_dc_snoop_req = snoop_req & ~snp_dc_done_q & ~ic_snp_wait;
+assign dc_snoop_req   = ic_snp_wait | ext_dc_snoop_req;
+assign dc_snoop_we    = ~ic_snp_wait & snoop_we;
+assign dc_snoop_addr  = ic_snp_wait ? ic_snp_addr_q : snoop_addr;
 assign ic_snoop_req   = snoop_req & ~snp_ic_done_q;
-wire dc_snp_done_now  = snp_dc_done_q | (dc_snoop_req & dc_snoop_ack);
+wire dc_snp_done_now  = snp_dc_done_q | (ext_dc_snoop_req & dc_snoop_ack);
 wire ic_snp_done_now  = snp_ic_done_q | (ic_snoop_req & ic_snoop_ack);
 wire snoop_all_done   = snoop_req & dc_snp_done_now & ic_snp_done_now;
 assign snoop_ack      = snoop_all_done;
@@ -867,9 +884,38 @@ always_ff @(posedge clk) begin
 		snp_dc_done_q <= 1'b0;
 		snp_ic_done_q <= 1'b0;
 	end else begin
-		if (dc_snoop_req & dc_snoop_ack) snp_dc_done_q <= 1'b1;
-		if (ic_snoop_req & ic_snoop_ack) snp_ic_done_q <= 1'b1;
+		if (ext_dc_snoop_req & dc_snoop_ack) snp_dc_done_q <= 1'b1;
+		if (ic_snoop_req     & ic_snoop_ack) snp_ic_done_q <= 1'b1;
 	end
+end
+
+always_ff @(posedge clk) begin
+	if (reset) begin
+		ic_snp_st_q <= ICSNP_IDLE;
+	end else begin
+		case (ic_snp_st_q)
+			ICSNP_IDLE: begin
+				if (ic_mem_req & ic_need_snp & ~snoop_req & ~(mem_active_q & ~mem_owner_q)) begin
+					ic_snp_st_q <= ICSNP_WAIT;
+				end
+			end
+			ICSNP_WAIT: begin
+				if (dc_snoop_ack)
+					ic_snp_st_q <= (ic_mem_req & ic_snp_match) ? ICSNP_DONE : ICSNP_IDLE;
+			end
+			ICSNP_DONE: begin
+				if (~ic_mem_req | ic_mem_ack | ~ic_snp_match)
+					ic_snp_st_q <= ICSNP_IDLE;
+			end
+			default: ic_snp_st_q <= ICSNP_IDLE;
+		endcase
+	end
+end
+
+// Reset-free 27-bit L1I-miss snoop address latch
+always_ff @(posedge clk) begin
+	if ((ic_snp_st_q == ICSNP_IDLE) & ic_mem_req)
+		ic_snp_addr_q <= ic_mem_addr[31:5];
 end
 
 // =========================================================================
@@ -1725,8 +1771,8 @@ ppc604_dcache_vipt u_dcache (
 	.icbi_addr          (dc_icbi_addr),
 	.icbi_ack           (dc_icbi_ack),
 	.snoop_req          (dc_snoop_req),
-	.snoop_we           (snoop_we),
-	.snoop_addr         (snoop_addr),
+	.snoop_we           (dc_snoop_we),
+	.snoop_addr         (dc_snoop_addr),
 	.snoop_ack          (dc_snoop_ack),
 	.mem_req            (dc_mem_req),
 	.mem_we             (dc_mem_we),
@@ -2683,6 +2729,7 @@ always_ff @(posedge clk) begin
 
 		// Quiescence settle counter (verifies IF, FQ, FQ_PIPE, ID/RF, IS, EX, D1A, D1B, D2, WB, WR, SB, MMU, bus idle)
 		if (if_idle & dc_ready & dc_sb_drain_empty & ~dc_mem_req & ~ic_mem_req &
+		    (ic_snp_st_q == ICSNP_IDLE) &
 		    ~mem_active_q & ~mmu_ptw_busy & ~if_fq_valid & ~fq_pipe_v & ~rf_ex_valid &
 		    ~is_v & ~ex_v & ~d1_v & ~d1b_v & ~d2_v &
 		    ~wb_v & ~wr_q.valid & ~wr_phase2_q & ~sb_commit_q & ~flush_pipe_q) begin

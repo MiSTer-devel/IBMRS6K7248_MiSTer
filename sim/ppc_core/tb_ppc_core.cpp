@@ -825,6 +825,190 @@ public:
 		std::printf("  [PASS] Checkstop halt when bus_mchk_err asserted with MSR[ME]=0\n");
 		return true;
 	}
+
+	// =========================================================================
+	// Suite 6: 32 KB 604e L1I-Miss -> L1D Clean-Push Snoop & Concurrent DMA Torture
+	// Verifies that dirty code written to L1D without dcbst/dcbf (as left behind
+	// by 16 KB load-displacement flush loops) is pushed clean to L2 before L1I
+	// fetches it, both after HID0[ICFI] and after icbi, under concurrent snoops.
+	// =========================================================================
+	bool run_604e_id_coherency_test() {
+		std::printf("\n=== [ID_COHERENCY] 604/604e L1I-Miss -> L1D Clean-Push Snoop & Mid-Snoop Redirect ===\n");
+		clear_ram();
+		std::fill(rom.begin(), rom.end(), 0xFF);
+
+		auto emit = [&](uint32_t &off, uint32_t insn) {
+			put_rom_word(off, insn);
+			off += 4;
+		};
+		auto op_addi  = [](uint32_t d, uint32_t a, int16_t imm)  { return (14u << 26) | (d << 21) | (a << 16) | (uint32_t(imm) & 0xFFFFu); };
+		auto op_addis = [](uint32_t d, uint32_t a, int16_t imm)  { return (15u << 26) | (d << 21) | (a << 16) | (uint32_t(imm) & 0xFFFFu); };
+		auto op_ori   = [](uint32_t a, uint32_t s, uint16_t imm) { return (24u << 26) | (s << 21) | (a << 16) | imm; };
+		auto op_stw   = [](uint32_t s, uint32_t a, int16_t d)    { return (36u << 26) | (s << 21) | (a << 16) | (uint32_t(d) & 0xFFFFu); };
+		auto op_divwd = [](uint32_t d, uint32_t a, uint32_t b)   { return (31u << 26) | (d << 21) | (a << 16) | (b << 11) | (491u << 1) | 1u; };
+		auto op_bc    = [](uint32_t bo, uint32_t bi, int16_t rel){ return (16u << 26) | (bo << 21) | (bi << 16) | (uint32_t(rel) & 0xFFFCu); };
+		auto op_mtspr = [](uint32_t spr, uint32_t s) {
+			uint32_t sp = ((spr & 0x1Fu) << 5) | ((spr >> 5) & 0x1Fu);
+			return (31u << 26) | (s << 21) | (sp << 11) | (467u << 1);
+		};
+		auto op_icbi  = [](uint32_t a, uint32_t b) { return (31u << 26) | (a << 16) | (b << 11) | (982u << 1); };
+		auto op_isync = []() { return (19u << 26) | (150u << 1); };
+		auto op_sync  = []() { return (31u << 26) | (598u << 1); };
+		auto op_mtlr  = [](uint32_t s) { return (31u << 26) | (s << 21) | (8u << 16) | (467u << 1); };
+		auto op_blrl  = []() { return (19u << 26) | (20u << 21) | (16u << 1) | 1u; };
+		auto op_blr   = []() { return (19u << 26) | (20u << 21) | (16u << 1); };
+		auto op_b     = [](int32_t rel) { return (18u << 26) | (uint32_t(rel) & 0x03FFFFFCu); };
+		auto emit_li32 = [&](uint32_t &off, uint32_t reg, uint32_t val) {
+			emit(off, op_addis(reg, 0, int16_t(val >> 16)));
+			emit(off, op_ori(reg, reg, uint16_t(val & 0xFFFFu)));
+		};
+
+		// Program at 0xFFF00100:
+		// 1. Enable L1I + L1D (HID0 = 0xCC00 -> ICE|DCE|ICFI|DCFI), sync, isync
+		// 2. Write function v1 at RAM 0x6000 (spanning 2 cache lines: 0x6000..0x6024)
+		//    WITHOUT dcbst/dcbf: returns r3 = 0x13572468!
+		// 3. Invalidate L1I via HID0[ICFI], sync, isync, call 0x6000 via blrl, store r3 -> RAM[0x400]
+		// 4. Overwrite function v2 at RAM 0x6000 (WITHOUT dcbst/dcbf): returns r3 = 0xCAFE55AA!
+		// 5. Issue icbi on 0x6000 & 0x6020, sync, isync, call 0x6000 via blrl, store r3 -> RAM[0x404]
+		// 6. Write mid-snoop branch-redirect test v3 at RAM 0x6100/0x6120/0x6180 (ALL dirty in L1D,
+		//    NO dcbst/dcbf!): divw. + bgt +0x64 at line end 0x611C lets IF1 speculatively miss &
+		//    snoop dirty line 0x6120 before redirecting mid-snoop to dirty line 0x6180 -> r3 = 0x5A5A9696!
+		// 7. Store r3 -> RAM[0x40C], write completion marker RAM[0x408] = 0x12345678, sync, spin
+		uint32_t o = 0x100;
+		emit(o, op_ori(3, 0, 0xCC00));
+		emit(o, op_mtspr(1008, 3)); // HID0 = ICE|DCE|ICFI|DCFI
+		emit(o, op_sync());
+		emit(o, op_isync());
+
+		emit(o, op_addi(10, 0, 0x6000));
+		// v1 @ 0x6000: lis r3, 0x1357; ori r3, r3, 0x2468; nop x6; blr (crosses into 0x6020!)
+		emit_li32(o, 11, op_addis(3, 0, 0x1357));
+		emit(o, op_stw(11, 10, 0x00));
+		emit_li32(o, 11, op_ori(3, 3, 0x2468));
+		emit(o, op_stw(11, 10, 0x04));
+		emit_li32(o, 11, 0x60000000u); // nop
+		for (int k = 2; k < 8; k++)
+			emit(o, op_stw(11, 10, int16_t(k * 4)));
+		emit_li32(o, 11, op_blr());
+		emit(o, op_stw(11, 10, 0x20));
+		// NO dcbst/dcbf! Only HID0[ICFI] + sync + isync!
+		emit(o, op_ori(3, 0, 0xC800)); // ICE|DCE|ICFI
+		emit(o, op_mtspr(1008, 3));
+		emit(o, op_sync());
+		emit(o, op_isync());
+		emit(o, op_mtlr(10));
+		emit(o, op_blrl());
+		emit(o, op_stw(3, 0, 0x400));
+
+		// v2 @ 0x6000: lis r3, 0xCAFE; ori r3, r3, 0x55AA (still dirty in L1D, NO dcbst/dcbf!)
+		emit_li32(o, 11, op_addis(3, 0, int16_t(0xCAFE)));
+		emit(o, op_stw(11, 10, 0x00));
+		emit_li32(o, 11, op_ori(3, 3, 0x55AA));
+		emit(o, op_stw(11, 10, 0x04));
+		emit(o, op_addi(12, 0, 0x20));
+		emit(o, op_icbi(0, 10));
+		emit(o, op_icbi(10, 12));
+		emit(o, op_sync());
+		emit(o, op_isync());
+		emit(o, op_mtlr(10));
+		emit(o, op_blrl());
+		emit(o, op_stw(3, 0, 0x404));
+
+		// v3 @ 0x6100..0x618C: mid-snoop branch redirect from dirty 0x6120 to dirty 0x6180
+		emit(o, op_addi(13, 0, 0x6100));
+		emit_li32(o, 11, 0x60000000u); // nop x4 at 0x6100..0x610C
+		for (int k = 0; k < 4; k++)
+			emit(o, op_stw(11, 13, int16_t(k * 4)));
+		emit_li32(o, 11, op_addi(4, 0, 100));
+		emit(o, op_stw(11, 13, 0x10));
+		emit_li32(o, 11, op_addi(5, 0, 10));
+		emit(o, op_stw(11, 13, 0x14));
+		emit_li32(o, 11, op_divwd(6, 4, 5)); // 17-cyc slow divide -> CR0[GT]=1
+		emit(o, op_stw(11, 13, 0x18));
+		emit_li32(o, 11, op_bc(12, 1, 0x64)); // bgt 0x6180 (from 0x611C; cold BTB falls through to 0x6120!)
+		emit(o, op_stw(11, 13, 0x1C));
+		// Wrong-path speculative dirty line @ 0x6120
+		emit_li32(o, 11, op_addis(3, 0, int16_t(0xDEAD)));
+		emit(o, op_stw(11, 13, 0x20));
+		emit_li32(o, 11, op_ori(3, 3, 0xBEEF));
+		emit(o, op_stw(11, 13, 0x24));
+		emit_li32(o, 11, op_blr());
+		emit(o, op_stw(11, 13, 0x28));
+		// Taken redirect target dirty line @ 0x6180 (NO dcbst/dcbf!)
+		emit_li32(o, 11, op_addis(3, 0, 0x5A5A));
+		emit(o, op_stw(11, 13, 0x80));
+		emit_li32(o, 11, op_ori(3, 3, 0x9696));
+		emit(o, op_stw(11, 13, 0x84));
+		emit_li32(o, 11, op_blr());
+		emit(o, op_stw(11, 13, 0x88));
+		// Only icbi + sync + isync (no dcbst/dcbf!)
+		emit(o, op_icbi(0, 13));
+		emit(o, op_addi(12, 0, 0x20));
+		emit(o, op_icbi(13, 12));
+		emit(o, op_addi(12, 0, 0x80));
+		emit(o, op_icbi(13, 12));
+		emit(o, op_sync());
+		emit(o, op_isync());
+		emit(o, op_mtlr(13));
+		emit(o, op_blrl());
+		emit(o, op_stw(3, 0, 0x40C));
+
+		emit_li32(o, 11, 0x12345678u);
+		emit(o, op_stw(11, 0, 0x408));
+		emit(o, op_sync());
+		emit(o, op_b(0));
+
+		// Run 4 passes: both 604 (16 KB) and 604e (32 KB), with external snoops OFF
+		// (proves internal L1I->L1D clean-push alone did it) and ON(1/11) with writes
+		// (proves zero deadlock/arbitration hazard with concurrent DMA snoops).
+		for (int pass = 0; pass < 4; pass++) {
+			const bool m604e   = (pass >= 2);
+			const bool ext_snp = ((pass & 1) != 0);
+			clear_ram();
+			lat_min        = 1;
+			lat_max        = ext_snp ? 4 : 2;
+			snoop_rate     = ext_snp ? 11 : 0;
+			snoop_allow_we = ext_snp;
+			reset_cpu(m604e, 0x4);
+
+			bool done = false;
+			for (int i = 0; i < 16000; i++) {
+				tick();
+				if ((i % 60) == 59) {
+					uint32_t saved_rate = snoop_rate;
+					snoop_rate = 0;
+					if (!issue_directed_snoop(0x400, false)) {
+						std::fprintf(stderr, "FAIL: ID_COHERENCY pass %d snoop timeout\n", pass);
+						return false;
+					}
+					if (rd_ram32(0x408) == 0x12345678u) { done = true; break; }
+					snoop_rate = saved_rate;
+				}
+			}
+			snoop_rate = 0;
+			if (!done) {
+				std::fprintf(stderr, "FAIL: ID_COHERENCY pass %d (%s) timed out (r400=%08x r404=%08x r40c=%08x r408=%08x)\n",
+				             pass, m604e ? "604e" : "604", rd_ram32(0x400), rd_ram32(0x404), rd_ram32(0x40C), rd_ram32(0x408));
+				return false;
+			}
+			uint32_t v1 = rd_ram32(0x400);
+			uint32_t v2 = rd_ram32(0x404);
+			uint32_t v3 = rd_ram32(0x40C);
+			uint32_t ram_code0 = rd_ram32(0x6000);
+			uint32_t ram_code8 = rd_ram32(0x6020);
+			uint32_t ram_tgt0  = rd_ram32(0x6180);
+			if (v1 != 0x13572468u || v2 != 0xCAFE55AAu || v3 != 0x5A5A9696u ||
+			    ram_code0 != op_addis(3, 0, int16_t(0xCAFE)) || ram_code8 != op_blr() ||
+			    ram_tgt0 != op_addis(3, 0, 0x5A5A)) {
+				std::fprintf(stderr, "FAIL: ID_COHERENCY pass %d (%s) v1=%08x v2=%08x v3=%08x ram[6000]=%08x ram[6180]=%08x\n",
+				             pass, m604e ? "604e" : "604", v1, v2, v3, ram_code0, ram_tgt0);
+				return false;
+			}
+			std::printf("  [PASS] pass %d (%s ext_snoop=%s): v1=0x%08x v2=0x%08x v3=0x%08x ram[6000]=0x%08x ram[6180]=0x%08x\n",
+			            pass, m604e ? "604e" : "604", ext_snp ? "ON(1/11)" : "OFF", v1, v2, v3, ram_code0, ram_tgt0);
+		}
+		return true;
+	}
 };
 
 } // namespace
@@ -856,11 +1040,13 @@ int main(int argc, char **argv) {
 	                         true, 1, 5, 37, true).passed;
 	// 5. Directed hardware hooks & coherency tests
 	all_ok &= h.run_directed_hook_tests();
+	// 6. 32 KB 604e L1I-miss -> L1D clean-push snoop & concurrent DMA torture
+	all_ok &= h.run_604e_id_coherency_test();
 
 	if (!all_ok) {
 		std::fprintf(stderr, "\n=== PPC604_CORE VERIFICATION: FAILED ===\n");
 		return 1;
 	}
-	std::printf("\n=== PPC604_CORE VERIFICATION: ALL 5 SUITES PASSED ===\n");
+	std::printf("\n=== PPC604_CORE VERIFICATION: ALL 6 SUITES PASSED ===\n");
 	return 0;
 }
