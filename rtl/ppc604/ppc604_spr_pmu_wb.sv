@@ -53,6 +53,7 @@ module ppc604_spr_pmu_wb
 	input  logic [4:0]  wb_crbb,
 	input  logic [3:0]  wb_crtt,
 	input  logic [3:0]  wb_sr_idx,
+	input  logic [5:0]  wb_ram_raddr,    // D2 pre-fetch addr for sync M10K (0..15 SR, 16..31 BAT, 32..35 SPRG)
 	input  logic [31:0] wb_op_a,         // mtspr / mtmsr / mtcrf / mtsr value
 	input  logic [31:0] wb_op_b,         // tlbie EA
 	input  logic        wb_stwcx_ok,
@@ -207,14 +208,17 @@ localparam int MSR_PM  = 2;
 // Architectural registers
 logic        mode_604e_q;
 logic [31:0] msr, cr, xer, lr, ctr, fpscr;
+// Local internal-only MSR shadows for abort/commit (severs msr_o cross-chip fanout from tbu/sda!)
+(* preserve, dont_merge *) logic msr_int_ee_q, msr_int_pr_q, msr_int_fpen_q;
 logic [31:0] srr0, srr1, dar, dsisr, sdr1;
-logic [31:0] sprg [4];
+// Single reset-free 64x32 sync-read SDP M10K for SR[0..15] (0..15), BAT[0..15] (16..31), SPRG[0..3] (32..35).
+// All writes to SR/BAT/SPRG are serializing in ppc604_core (zero same-edge RDW hazard).
+(* ramstyle = "M10K, no_rw_check" *) logic [31:0] spr_ram [0:63];
+logic [31:0] spr_ram_q;
 logic [31:0] dec_r, tbl, tbu;
 logic        dec_pending;
 logic [31:0] hid0, ear, iabr, dabr;
 logic [3:0]  pir;
-logic [15:0][31:0] bat;
-logic [15:0][31:0] sr;
 
 // PMU registers (PMC3/PMC4/MMCR1 active in 604e mode)
 logic [31:0] mmcr0, mmcr1;
@@ -242,37 +246,34 @@ function automatic logic [3:0] cr_extract(input logic [31:0] v, input logic [2:0
 	end
 endfunction
 
-// Compact 2-level SPR legality decoder (MPC604UM Table 2-2 & MPC604EUM Table 2-2)
+// Compact 2-level SPR legality decoder (5/6-input LUT factored, MPC604UM/604EUM Table 2-2)
 function automatic logic spr_known_of(
 	input logic [9:0] n,
 	input logic       is_mf,
 	input logic       is_604e
 );
-	logic ok_lo, ok_mid, ok_bat, ok_pmu, ok_hi;
+	logic lo_hi, lo_lo, mid_hi, mid_lo, ok_bat, pmu_hi, pmu_lo_a, pmu_lo_b, hi_hi, hi_lo;
 	begin
-		ok_lo = (n[9:5] == 5'd0) & (
-			(n[4:0] == 5'd1)  | (n[4:0] == 5'd8)  | (n[4:0] == 5'd9)  |
-			(n[4:0] == 5'd18) | (n[4:0] == 5'd19) | (n[4:0] == 5'd22) |
-			(n[4:0] == 5'd25) | (n[4:0] == 5'd26) | (n[4:0] == 5'd27)
-		);
-		ok_mid = (n[9:5] == 5'b01000) & (
-			(n[4:2] == 3'b100) |                               // 272..275 SPRG0..3
-			(n[4:0] == 5'd26)  |                               // 282 EAR
-			(n[4:1] == 4'b1110) |                              // 284..285 TBL/TBU
-			(n[4:0] == 5'd31)  |                               // 287 PVR
-			(is_mf & (n[4:1] == 4'b0110))                      // 268..269 TB read
-		);
-		ok_bat = (n[9:4] == 6'b100001);                        // 528..543 IBAT/DBAT
-		ok_pmu = (n[9:5] == 5'b11101) & (
-			(is_604e & is_mf & (n[4:3] == 2'b01)) |            // 936..943 UPMU RO
-			((n[4:3] == 2'b11) & (~n[2] | (n[1:0] == 2'b11) | is_604e)) // 952..959
-		);
-		ok_hi = (n[9:4] == 6'b111111) & (
-			(n[3:0] == 4'd0)  | (n[3:0] == 4'd2)  |
-			(n[3:0] == 4'd5)  | (n[3:0] == 4'd15) |
-			(is_604e & (n[3:0] == 4'd1))                       // 1009 HID1
-		);
-		spr_known_of = ok_lo | ok_mid | ok_bat | ok_pmu | ok_hi;
+		lo_hi  = (n[9:5] == 5'd0);
+		lo_lo  = (n[4:0] == 5'd1)  | (n[4:0] == 5'd8)  | (n[4:0] == 5'd9)  |
+		         (n[4:0] == 5'd18) | (n[4:0] == 5'd19) | (n[4:0] == 5'd22) |
+		         (n[4:0] == 5'd25) | (n[4:0] == 5'd26) | (n[4:0] == 5'd27);
+		mid_hi = (n[9:5] == 5'b01000);
+		mid_lo = (n[4:2] == 3'b100) |                               // 272..275 SPRG0..3
+		         (n[4:0] == 5'd26)  |                               // 282 EAR
+		         (n[4:1] == 4'b1110) |                              // 284..285 TBL/TBU
+		         (n[4:0] == 5'd31)  |                               // 287 PVR
+		         (is_mf & (n[4:1] == 4'b0110));                     // 268..269 TB read
+		ok_bat = (n[9:4] == 6'b100001);                             // 528..543 IBAT/DBAT
+		pmu_hi   = (n[9:5] == 5'b11101);
+		pmu_lo_a = is_604e & is_mf & (n[4:3] == 2'b01);             // 936..943 UPMU RO
+		pmu_lo_b = (n[4:3] == 2'b11) & (~n[2] | (n[1:0] == 2'b11) | is_604e); // 952..959
+		hi_hi  = (n[9:4] == 6'b111111);
+		hi_lo  = (n[3:0] == 4'd0)  | (n[3:0] == 4'd2)  |
+		         (n[3:0] == 4'd5)  | (n[3:0] == 4'd15) |
+		         (is_604e & (n[3:0] == 4'd1));                      // 1009 HID1
+		spr_known_of = (lo_hi & lo_lo) | (mid_hi & mid_lo) | ok_bat |
+		               (pmu_hi & (pmu_lo_a | pmu_lo_b)) | (hi_hi & hi_lo);
 	end
 endfunction
 
@@ -289,8 +290,8 @@ assign spr_illegal = (sys_is_mfspr | sys_is_mtspr) & ~spr_known_of(wb_spr, sys_i
 
 // ---- Shallow 4-group SPR / system-register read mux ----
 logic [31:0] spr_grp_a, spr_grp_b1, spr_grp_b2, spr_grp_pmu, spr_rdata;
-wire  [31:0] bat_rd     = bat[wb_spr[3:0]];
-wire  [31:0] sr_rd      = sr[wb_sr_idx];
+wire  [31:0] bat_rd     = spr_ram_q;
+wire  [31:0] sr_rd      = spr_ram_q;
 
 always_comb begin
 	spr_grp_a   = 32'd0;
@@ -298,35 +299,26 @@ always_comb begin
 	spr_grp_b2  = 32'd0;
 	spr_grp_pmu = 32'd0;
 
-	case (wb_spr[4:0])
-		5'd1:   spr_grp_a = xer;
-		5'd8:   spr_grp_a = lr;
-		5'd9:   spr_grp_a = ctr;
-		5'd18:  spr_grp_a = dsisr;
-		5'd19:  spr_grp_a = dar;
-		5'd22:  spr_grp_a = dec_r;
-		5'd25:  spr_grp_a = sdr1;
-		5'd26:  spr_grp_a = srr0;
-		5'd27:  spr_grp_a = srr1;
-		default: spr_grp_a = 32'd0;
+	// 2-level factored group muxes (exact for all valid SPRs; cuts 1 LUT level off wb_spr -> wr_q.gpr_wdata0!)
+	case (wb_spr[4:3])
+		2'b00:   spr_grp_a = xer;
+		2'b01:   spr_grp_a = wb_spr[0] ? ctr : lr;
+		2'b10:   spr_grp_a = wb_spr[2] ? dec_r : (wb_spr[0] ? dar : dsisr);
+		default: spr_grp_a = wb_spr[1] ? (wb_spr[0] ? srr1 : srr0) : sdr1;
 	endcase
 
-	case (wb_spr[4:0])
-		5'd12, 5'd28: spr_grp_b1 = tbl;
-		5'd13, 5'd29: spr_grp_b1 = tbu;
-		5'd16, 5'd17, 5'd18, 5'd19: spr_grp_b1 = sprg[wb_spr[1:0]];
-		5'd26: spr_grp_b1 = ear;
-		5'd31: spr_grp_b1 = pvr_val;
+	case (wb_spr[3:2])
+		2'b00:   spr_grp_b1 = spr_ram_q;
+		2'b10:   spr_grp_b1 = ear;
+		2'b11:   spr_grp_b1 = wb_spr[1] ? pvr_val : (wb_spr[0] ? tbu : tbl);
 		default: spr_grp_b1 = 32'd0;
 	endcase
 
-	case (wb_spr[3:0])
-		4'd0:   spr_grp_b2 = hid0;
-		4'd1:   spr_grp_b2 = hid1_val;
-		4'd2:   spr_grp_b2 = iabr;
-		4'd5:   spr_grp_b2 = dabr;
-		4'd15:  spr_grp_b2 = {28'd0, pir};
-		default: spr_grp_b2 = 32'd0;
+	case (wb_spr[2:1])
+		2'b00:   spr_grp_b2 = wb_spr[0] ? hid1_val : hid0;
+		2'b01:   spr_grp_b2 = iabr;
+		2'b10:   spr_grp_b2 = dabr;
+		default: spr_grp_b2 = {28'd0, pir};
 	endcase
 
 	case (wb_spr[2:0])
@@ -495,19 +487,19 @@ logic pmu_irq_pend_q;
 assign pmu_irq_pending = pmu_irq_pend_q;
 
 // ---- Precise WB exception priority ----
-wire fp_trap_on = msr[MSR_FE0] | msr[MSR_FE1];
+wire fp_trap_on = msr_int_fpen_q;
 
 wire x_sreset   = sreset_q;
 wire x_mchk     = mchk_q & msr[MSR_ME];
 wire x_chkstop  = mchk_q & ~msr[MSR_ME];
 
-wire x_irq_ext  = wb_valid & wb_first & msr[MSR_EE] & ext_irq_q;
-wire x_irq_pmu  = wb_valid & wb_first & msr[MSR_EE] & ~ext_irq_q & pmu_irq_pend_q;
-wire x_irq_dec  = wb_valid & wb_first & msr[MSR_EE] & ~ext_irq_q & ~pmu_irq_pend_q & dec_pending;
+wire x_irq_ext  = wb_valid & wb_first & msr_int_ee_q & ext_irq_q;
+wire x_irq_pmu  = wb_valid & wb_first & msr_int_ee_q & ~ext_irq_q & pmu_irq_pend_q;
+wire x_irq_dec  = wb_valid & wb_first & msr_int_ee_q & ~ext_irq_q & ~pmu_irq_pend_q & dec_pending;
 wire x_iabr     = wb_valid & wb_iabr_hit;
 wire x_isi      = wb_valid & wb_isi;
 wire x_fpe_pend = wb_valid & wb_first & fpscr[30] & fp_trap_on;
-wire x_priv     = wb_valid & wb_priv & msr[MSR_PR] & ~spr_illegal;
+wire x_priv     = wb_valid & wb_priv & msr_int_pr_q & ~spr_illegal;
 wire x_ill      = wb_valid & (wb_ill | spr_illegal);
 wire x_fpu      = wb_valid & wb_fp_unavail;
 wire x_sc       = wb_valid & sys_is_sc;
@@ -517,20 +509,20 @@ wire x_dsi      = wb_valid & wb_dsi;
 
 // mchk_q always aborts (either 0x0200 or checkstop), removing MSR[ME] from abort cone
 wire x_abort_no_spr = x_sreset | mchk_q | x_irq_ext | x_irq_pmu | x_irq_dec |
-                      x_iabr | x_isi | x_fpe_pend | (wb_valid & wb_priv & msr[MSR_PR]) |
+                      x_iabr | x_isi | x_fpe_pend | (wb_valid & wb_priv & msr_int_pr_q) |
                       (wb_valid & wb_ill) | x_fpu | x_sc | x_trap | x_align | x_dsi;
 
-wire x_abort_any = x_sreset | mchk_q | x_irq_ext | x_irq_pmu | x_irq_dec |
-                   x_iabr | x_isi | x_fpe_pend | x_priv | x_ill | x_fpu |
-                   x_sc | x_trap | x_align | x_dsi;
+wire x_abort_any = x_abort_no_spr | (wb_valid & spr_illegal);
 
 // Retiring FP op enabled trap and Trace (0x0D00) commit the instruction first.
 // mtmsr setting (0->1) or clearing (1->0) MSR[SE] does not self-trace (PEM §6.4.12).
-wire x_fpen  = wb_valid & ~x_abort_any & wb_fpen & fp_trap_on;
-wire x_trace = wb_valid & wb_last & ~x_abort_any & ~x_fpen & ~sys_is_rfi &
-               ((msr[MSR_SE] & ~(sys_is_mtmsr & ~wb_op_a[MSR_SE])) | (msr[MSR_BE] & wb_is_branch));
+// Note: fpen and mtmsr never have spr_illegal==1 (distinct sys_op), severing spr_illegal from msr_pre_exc/srr1[15:0]!
+wire x_fpen  = wb_valid & ~x_abort_no_spr & ~wb_is_sys & wb_fpen & fp_trap_on;
+wire x_trace_no_spr = wb_valid & wb_last & ~x_abort_no_spr & ~x_fpen & ~sys_is_rfi &
+                      ((msr[MSR_SE] & ~(sys_is_mtmsr & ~wb_op_a[MSR_SE])) | (msr[MSR_BE] & wb_is_branch));
+wire x_trace = x_trace_no_spr & ~spr_illegal;
 
-wire any_exc = (x_abort_any | x_fpen | x_trace) & ~checkstop_q & ~(x_chkstop & ~x_sreset);
+wire any_exc = (x_abort_any | x_fpen | x_trace_no_spr) & ~checkstop_q & ~(x_chkstop & ~x_sreset);
 
 logic [12:0] exc_vec_w;
 logic [31:0] exc_srr1_info;
@@ -572,8 +564,8 @@ always_comb begin
 end
 
 // If mtmsr commits while MSR[SE]=1 and keeps MSR[SE]=1, Trace (0x0D00) saves
-// and vectors using the post-mtmsr MSR value.
-wire        trace_mtmsr = x_trace & sys_is_mtmsr;
+// and vectors using the post-mtmsr MSR value. sys_is_mtmsr implies spr_illegal==0.
+wire        trace_mtmsr = x_trace_no_spr & sys_is_mtmsr;
 wire [31:0] msr_pre_exc = trace_mtmsr ? (wb_op_a & MSR_MASK) : msr;
 wire [31:0] vec_base    = msr_pre_exc[MSR_IP] ? 32'hFFF00000 : 32'h00000000;
 wire [31:0] exc_target  = vec_base | {19'd0, exc_vec_w};
@@ -692,6 +684,67 @@ wire exc_wr_dsi   = wb_valid & ~checkstop_q & ~wb_is_sys & exc_set_dar_dsi;
 wire exc_clr_dec  = ~checkstop_q & exc_is_dec;
 wire exc_clr_pmu  = ~checkstop_q & exc_is_pmu;
 
+// Single reset-free 64x32 sync-read SDP M10K for SR[0..15], BAT[0..15], SPRG[0..3]
+wire        spr_is_bat_w  = (wb_spr[9:4] == 6'b100001);
+wire        spr_is_sprg_w = (wb_spr[9:2] == 8'b01000100);
+wire        spr_ram_we    = (wb_commit_no_spr & sys_is_mtsr) |
+                            (mtspr_commit & (spr_is_bat_w | spr_is_sprg_w));
+wire [5:0]  spr_ram_waddr = sys_is_mtsr  ? {2'b00, wb_sr_idx} :
+                            spr_is_bat_w ? {2'b01, wb_spr[3:0]} :
+                                           {4'b1000, wb_spr[1:0]};
+wire [31:0] spr_ram_wdata = (mtspr_commit & spr_is_bat_w)
+                            ? (wb_op_a & (wb_spr[0] ? 32'hFFFE007B : 32'hFFFE1FFF))
+                            : wb_op_a;
+
+always_ff @(posedge clk) begin
+	if (spr_ram_we) spr_ram[spr_ram_waddr] <= spr_ram_wdata;
+	spr_ram_q <= spr_ram[wb_ram_raddr];
+end
+
+// Reset-free architectural data registers (MPC604UM Table 2-17: undefined at HRESET)
+always_ff @(posedge clk) begin
+	if (wb_commit_no_spr & sys_is_mtsr) begin
+		sr_widx  <= wb_sr_idx;
+		sr_wdata <= wb_op_a;
+	end
+	if (wb_commit_no_spr & sys_is_tlbie) begin
+		tlbie_ea <= wb_op_b;
+	end
+
+	if (mtspr_commit) begin
+		if (spr_is_bat_w) begin
+			bat_wdata <= wb_op_a & (wb_spr[0] ? 32'hFFFE007B : 32'hFFFE1FFF);
+			bat_widx  <= wb_spr[3:0];
+		end else begin
+			case (wb_spr)
+				10'd18:   dsisr <= wb_op_a;
+				10'd19:   dar   <= wb_op_a;
+				10'd27:   srr1  <= wb_op_a;
+				10'd955:  sia   <= wb_op_a;
+				10'd959:  sda   <= wb_op_a;
+				default: ;
+			endcase
+		end
+	end
+
+	if (mmcr0[26] & pmu_msb_edge) begin
+		sia <= wb_pc;
+		sda <= wb_ea_sample;
+	end
+
+	if (any_exc) begin
+		srr1 <= (msr_pre_exc & SRR1_MASK) | exc_srr1_info;
+	end
+
+	if (exc_wr_align) begin
+		dar   <= wb_align_dar;
+		dsisr <= wb_align_dsisr;
+	end else if (exc_wr_dsi) begin
+		dar   <= wb_dsi_dar;
+		dsisr <= wb_dsi_dsisr;
+	end
+end
+
 always_ff @(posedge clk) begin
 	ext_irq_q    <= ext_irq & ~reset;
 	sreset_q     <= sreset_req & ~reset;
@@ -716,7 +769,7 @@ always_ff @(posedge clk) begin
 		if (dec_zero) dec_pending <= 1'b1;
 	end
 
-	// Active PMU counters and SIA/SDA sampling
+	// Active PMU counters
 	tb_sel_prev <= tb_sel_bit;
 	if (~pmu_freeze & tb_bit_trans & mmcr0[22])
 		tb_int_latched <= 1'b1;
@@ -730,11 +783,6 @@ always_ff @(posedge clk) begin
 		pmc4 <= pmc4_next;
 	end
 
-	if (mmcr0[26] & pmu_msb_edge) begin
-		sia <= wb_pc;
-		sda <= wb_ea_sample;
-	end
-
 	// Commit architectural state (spr_illegal only arises on mfspr/mtspr to
 	// unimplemented SPRs, which match none of the architectural write enables)
 	if (wb_commit_no_spr) begin
@@ -742,52 +790,36 @@ always_ff @(posedge clk) begin
 		xer   <= xer_next;
 		lr    <= lr_next;
 		ctr   <= ctr_next;
-		fpscr <= fpscr_next;
-		msr   <= msr_next;
+		fpscr          <= fpscr_next;
+		msr            <= msr_next;
+		msr_int_ee_q   <= msr_next[MSR_EE];
+		msr_int_pr_q   <= msr_next[MSR_PR];
+		msr_int_fpen_q <= msr_next[MSR_FE0] | msr_next[MSR_FE1];
 
-		if (sys_is_mtsr) begin
-			sr[wb_sr_idx] <= wb_op_a;
-			sr_we         <= 1'b1;
-			sr_widx       <= wb_sr_idx;
-			sr_wdata      <= wb_op_a;
-		end
-
-		if (sys_is_tlbie) begin
-			tlbie_pulse <= 1'b1;
-			tlbie_ea    <= wb_op_b;
-		end
+		if (sys_is_mtsr)  sr_we       <= 1'b1;
+		if (sys_is_tlbie) tlbie_pulse <= 1'b1;
 	end
 
 	if (mtspr_commit) begin
 		if (wb_spr[9:4] == 6'b100001) begin
-			bat[wb_spr[3:0]] <= wb_op_a & (wb_spr[0] ? 32'hFFFE007B : 32'hFFFE1FFF);
-			bat_we           <= 1'b1;
-			bat_widx         <= wb_spr[3:0];
-			bat_wdata        <= wb_op_a & (wb_spr[0] ? 32'hFFFE007B : 32'hFFFE1FFF);
-		end
-		else begin
+			bat_we <= 1'b1;
+		end else begin
 			case (wb_spr)
-				10'd18:   dsisr <= wb_op_a;
-				10'd19:   dar   <= wb_op_a;
-				10'd22:   begin
+				10'd22: begin
 					dec_r <= wb_op_a;
 					if (~dec_r[31] & wb_op_a[31]) dec_pending <= 1'b1;
 				end
 				10'd25:   sdr1  <= wb_op_a & 32'hFFFF01FF;
 				10'd26:   srr0  <= wb_op_a & 32'hFFFFFFFC;
-				10'd27:   srr1  <= wb_op_a;
-				10'd272, 10'd273, 10'd274, 10'd275: sprg[wb_spr[1:0]] <= wb_op_a;
 				10'd282:  ear   <= wb_op_a & 32'h8000003F;
 				10'd284:  tbl   <= wb_op_a;
 				10'd285:  tbu   <= wb_op_a;
 				10'd952:  mmcr0 <= wb_op_a;
 				10'd953:  pmc1  <= wb_op_a;
 				10'd954:  pmc2  <= wb_op_a;
-				10'd955:  sia   <= wb_op_a;
 				10'd956:  if (mode_604e_q) mmcr1 <= wb_op_a & 32'hFFC00000;
 				10'd957:  if (mode_604e_q) pmc3  <= wb_op_a;
 				10'd958:  if (mode_604e_q) pmc4  <= wb_op_a;
-				10'd959:  sda   <= wb_op_a;
 				10'd1008: begin
 					hid0           <= wb_op_a & ~32'h00000C00;
 					ic_flash_inval <= wb_op_a[11];
@@ -803,18 +835,11 @@ always_ff @(posedge clk) begin
 
 	// Exception entry (overrides normal MSR write, including x_fpen and x_trace)
 	if (any_exc) begin
-		srr0 <= exc_srr0_val & 32'hFFFFFFFC;
-		srr1 <= (msr_pre_exc & SRR1_MASK) | exc_srr1_info;
-		msr  <= exc_is_mchk ? msr_mchk : msr_exc;
-	end
-
-	if (exc_wr_align) begin
-		dar   <= wb_align_dar;
-		dsisr <= wb_align_dsisr;
-	end
-	else if (exc_wr_dsi) begin
-		dar   <= wb_dsi_dar;
-		dsisr <= wb_dsi_dsisr;
+		srr0           <= exc_srr0_val & 32'hFFFFFFFC;
+		msr            <= exc_is_mchk ? msr_mchk : msr_exc;
+		msr_int_ee_q   <= 1'b0;
+		msr_int_pr_q   <= 1'b0;
+		msr_int_fpen_q <= 1'b0;
 	end
 
 	if (exc_clr_dec) dec_pending <= 1'b0;
@@ -856,10 +881,10 @@ always_ff @(posedge clk) begin
 		ctr            <= 32'd0;
 		fpscr          <= 32'd0;
 		msr            <= 32'h00000040; // IP = 1 (vectors at 0xFFF0_0nnn)
+		msr_int_ee_q   <= 1'b0;
+		msr_int_pr_q   <= 1'b0;
+		msr_int_fpen_q <= 1'b0;
 		srr0           <= reset_pc & 32'hFFFFFFFC;
-		srr1           <= 32'd0;
-		dar            <= 32'd0;
-		dsisr          <= 32'd0;
 		sdr1           <= 32'd0;
 		dec_r          <= 32'hFFFFFFFF;
 		dec_pending    <= 1'b0;
@@ -876,8 +901,6 @@ always_ff @(posedge clk) begin
 		pmc2           <= 32'd0;
 		pmc3           <= 32'd0;
 		pmc4           <= 32'd0;
-		sia            <= 32'd0;
-		sda            <= 32'd0;
 		tb_sel_prev    <= 1'b0;
 		tb_int_latched <= 1'b0;
 		bat_we         <= 1'b0;
@@ -885,11 +908,6 @@ always_ff @(posedge clk) begin
 		tlbie_pulse    <= 1'b0;
 		ic_flash_inval <= 1'b0;
 		dc_flash_inval <= 1'b0;
-		for (int i = 0; i < 4; i++) sprg[i] <= 32'd0;
-		for (int i = 0; i < 16; i++) begin
-			bat[i] <= 32'd0;
-			sr[i]  <= 32'd0;
-		end
 	end
 end
 
