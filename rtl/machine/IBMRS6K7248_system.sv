@@ -251,7 +251,7 @@ always_ff @(posedge clk) begin
 	bk_base_s2    <= bk_base_s1;
 	rom_512k_s1   <= rom_512k;
 	rom_512k_s2   <= rom_512k_s1;
-	mode_604e_s1  <= (planar_id == 8'hF6); // 7248-133 -> MPC604e (PVR 0x00090204, 32K/32K L1)
+	mode_604e_s1  <= (planar_id == 8'hF7) || (planar_id == 8'hF6); // 7248-133 -> MPC604e (PVR 0x00090204, 32K/32K L1)
 	mode_604e_s2  <= mode_604e_s1;
 	hid1_pll_s1   <= hid1_pll_cfg;
 	hid1_pll_s2   <= hid1_pll_s1;

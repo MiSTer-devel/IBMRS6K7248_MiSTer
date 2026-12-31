@@ -49,7 +49,26 @@ set_global_assignment -name ECO_OPTIMIZE_TIMING ON
 set_global_assignment -name PERIPHERY_TO_CORE_PLACEMENT_AND_ROUTING_OPTIMIZATION ON
 set_global_assignment -name PHYSICAL_SYNTHESIS_ASYNCHRONOUS_SIGNAL_PIPELINING ON
 set_global_assignment -name ALM_REGISTER_PACKING_EFFORT HIGH
+set_global_assignment -name DSP_BLOCK_BALANCING "DSP BLOCKS"
+set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 2.5
+set_global_assignment -name ROUTER_TIMING_OPTIMIZATION_LEVEL MAXIMUM
 set_global_assignment -name SEED 2
+
+# Per-hierarchy speed & packing isolation for 148.5 MHz pll_hdmi (ascal/osd) and s3video
+# (keep AUTO_RESOURCE_SHARING/MUX_RESTRUCTURE default on ppc604_core/l2cache to hold ~90% ALMs)
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "emu:emu|IBMRS6K7248_system:system|IBMRS6K7248_s3video:s3video"
+set_instance_assignment -name MUX_RESTRUCTURE OFF -to "emu:emu|IBMRS6K7248_system:system|IBMRS6K7248_s3video:s3video"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "SPARSE AUTO" -to "emu:emu|IBMRS6K7248_system:system|IBMRS6K7248_s3video:s3video"
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "ascal:ascal"
+set_instance_assignment -name MUX_RESTRUCTURE OFF -to "ascal:ascal"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "SPARSE AUTO" -to "ascal:ascal"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "ascal:ascal"
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "osd:hdmi_osd"
+set_instance_assignment -name MUX_RESTRUCTURE OFF -to "osd:hdmi_osd"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "SPARSE AUTO" -to "osd:hdmi_osd"
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "osd:vga_osd"
+set_instance_assignment -name MUX_RESTRUCTURE OFF -to "osd:vga_osd"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "SPARSE AUTO" -to "osd:vga_osd"
 
 # Per-hierarchy area trims ONLY on relaxed non-critical blocks; keep SPEED globally for
 # ppc604_core, l2cache, ascal/osd (148.5 MHz HDMI), scsitgt, and timing-sensitive 60 MHz blocks
