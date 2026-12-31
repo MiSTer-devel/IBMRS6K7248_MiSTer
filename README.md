@@ -18,25 +18,25 @@ A single 1200 MHz PLL VCO drives the 60 MHz motherboard bus, the 100 MHz HPS DDR
 
 ## Cyclone V Fit and 4-Corner Timing
 
-Measured on Quartus Prime 17.0.2 Lite Edition (seed 7) with full 4-corner TimeQuest analysis (-40 C to 100 C, Slow and Fast corners):
+Measured on Quartus Prime 17.0.2 Lite Edition (seed 8) with full 4-corner TimeQuest analysis (-40 C to 100 C, Slow and Fast corners):
 
 | Metric | Used | Available | Utilization |
 | --- | ---: | ---: | ---: |
-| ALMs | 37,955 | 41,910 | 90.6% |
-| Registers | 47,348 | — | — |
+| ALMs | 38,247 | 41,910 | 91.3% |
+| Registers | 47,803 | — | — |
 | M10K blocks | 483 | 553 | 87.3% |
 | DSP blocks | 46 | 112 | 41.1% |
 | MLAB bits | 0 | — | 0.0% |
-| Peak interconnect | — | — | 60.0% |
+| Peak interconnect | — | — | 65.0% |
 
-| Clock Domain | Target MHz | Slow 100C Fmax | Slow -40C Fmax | Worst Setup Slack | TNS |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| clk_cpu | 109.09 | 110.29 MHz | 111.76 MHz | +0.099 ns | 0.000 ns |
-| clk_bus | 60.00 | 69.06 MHz | 68.23 MHz | — | 0.000 ns |
-| clk_mem | 100.00 | 108.23 MHz | 108.08 MHz | — | 0.000 ns |
-| pll_hdmi | 148.54 | 161.52 MHz | 156.40 MHz | +0.338 ns | 0.000 ns |
+| Clock Domain | Target MHz | Slow 100C Fmax | Slow -40C Fmax | Worst Setup Slack | Worst Hold Slack | TNS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| clk_cpu | 109.09 | 112.12 MHz | 113.95 MHz | +0.247 ns | +0.069 ns | 0.000 ns |
+| clk_bus | 60.00 | 66.33 MHz | 65.34 MHz | +1.361 ns | +0.120 ns | 0.000 ns |
+| clk_mem | 100.00 | 110.41 MHz | 103.06 MHz | +0.297 ns | +0.120 ns | 0.000 ns |
+| pll_hdmi | 148.54 | 157.48 MHz | 156.79 MHz | +0.354 ns | +0.110 ns | 0.000 ns |
 
-Across all four corners and every clock domain, design-wide worst Setup slack is +0.099 ns, worst Hold slack is +0.107 ns, and all Setup, Hold, Recovery, Removal, and Minimum Pulse Width checks pass with 0.000 ns TNS, zero dropped M10K inferences, and zero DRC errors.
+All Setup, Hold, Recovery, Removal, and Minimum Pulse Width checks pass with 0.000 ns TNS across all four corners, zero dropped M10K inferences, and zero DRC errors.
 
 ## Accuracy, Tradeoffs, and Known Limitations
 

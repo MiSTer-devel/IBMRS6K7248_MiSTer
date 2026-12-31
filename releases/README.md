@@ -3,9 +3,9 @@
 ## 2026-12-31
 
 File: `releases/IBMRS6K7248_20261231.rbf`
-Commit: `7ebb5f9e0bb2a6274e61fa98f1cb1d5d2c7067db` (source `4744f0234a71bb564a5a67f4e25a3351c4c2e527`, fitter seed 7)
-MD5: `ec525cb23de0cf7d6f249d7d549be152`
-SHA-256: `d10b299cf9ad11f11660462a06a2a3a10e435e8514542d02b8c7a0625a85ef2c`
+Commit: `7238971b8424f72694a87a34bb4c0d4cc93b9a24` (source `d98964353b87b6cb6ce10b166faafa5e955f3548`, fitter seed 8)
+MD5: `dc271c98365bf7fca4c71c98da7bb8a6`
+SHA-256: `a7702bdad987e8dceed71bde9c1c7ca1af1d282819803a3033441a09803efae2`
 
 This single bitstream replaces the earlier separate 70 MHz and 90 MHz releases. It defaults to 109.1 MHz with full 4-corner static timing closure across every clock domain and allows live runtime CPU speed switching from the OSD (66.7, 80, 100, 109.1, 120, and 133.3 MHz).
 
@@ -18,15 +18,16 @@ Main changes compared to `releases/IBMRS6K7248_20261109.rbf`:
 - Fixed IDE hard disk, ATAPI CD-ROM, and Power Series 850 interrupt/taskfile handling for reliable OS/2 Warp PowerPC booting.
 - Fixed an instruction-cache word-parity selection bug across ITLB misses and 604e 4 KB virtual synonym lookups.
 - Added an unconditional L1I-miss to L1D clean-push snoop with redirect guard so dirty code written into write-back L1D without per-line flush (such as firmware loaders and OS/2 Stage-2) stays coherent in both 16 KB 604 and 32 KB 604e modes.
-- Trimmed ALM usage across both the CPU and 60 MHz peripherals so the full design fits at 90.6% ALMs with zero dropped M10K blocks and zero MLABs.
+- Fixed BTB branch-folding edge cases: isolated fold entries by `MSR[LE]` with commit-edge `IR`/`LE` sampling, prevented not-taken folded immediate branches from reusing evicted BTB targets, enforced disjoint Way-0/Way-1 hits with in-place same-tag overwrite, disabled folding when uncached or instruction cache is off, stepped the fold epoch on DMA write snoops, and guarded sweep wrap.
+- Trimmed ALM usage across both the CPU and 60 MHz peripherals so the full design fits at 91.3% ALMs with zero dropped M10K blocks and zero MLABs.
 
-4-corner TimeQuest STA summary (seed 7, design-wide Setup WNS +0.099 ns, Hold WNS +0.107 ns, 0.000 ns Setup, Hold, Recovery, Removal, and MPW TNS across every clock domain):
+4-corner TimeQuest STA summary (seed 8, 0.000 ns Setup, Hold, Recovery, Removal, and MPW TNS across every clock domain):
 
-| Clock Domain | Target MHz | Slow 100C Fmax | Slow -40C Fmax | Worst Setup Slack |
-| --- | ---: | ---: | ---: | ---: |
-| clk_cpu | 109.09 | 110.29 MHz | 111.76 MHz | +0.099 ns |
-| clk_bus | 60.00 | 69.06 MHz | 68.23 MHz | — |
-| clk_mem | 100.00 | 108.23 MHz | 108.08 MHz | — |
-| pll_hdmi | 148.54 | 161.52 MHz | 156.40 MHz | +0.338 ns |
+| Clock Domain | Target MHz | Slow 100C Fmax | Slow -40C Fmax | Worst Setup Slack | Worst Hold Slack |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| clk_cpu | 109.09 | 112.12 MHz | 113.95 MHz | +0.247 ns | +0.069 ns |
+| clk_bus | 60.00 | 66.33 MHz | 65.34 MHz | +1.361 ns | +0.120 ns |
+| clk_mem | 100.00 | 110.41 MHz | 103.06 MHz | +0.297 ns | +0.120 ns |
+| pll_hdmi | 148.54 | 157.48 MHz | 156.79 MHz | +0.354 ns | +0.110 ns |
 
-Cyclone V resource utilization: 37,955 / 41,910 ALMs (90.6%), 47,348 registers, 483 / 553 M10K blocks (87.3%), 46 / 112 DSP blocks (41.1%), 0 MLAB bits, 60.0% peak interconnect.
+Cyclone V resource utilization: 38,247 / 41,910 ALMs (91.3%), 47,803 registers, 483 / 553 M10K blocks (87.3%), 46 / 112 DSP blocks (41.1%), 0 MLAB bits, 65.0% peak interconnect.
