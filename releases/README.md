@@ -28,4 +28,4 @@ Main changes compared to `releases/IBMRS6K7248_20261109.rbf`:
 | clk_mem | 100.00 | 109.29 MHz | 106.30 MHz | +0.593 ns | +0.120 ns |
 | pll_hdmi | 148.54 | 155.04 MHz | 152.42 MHz | +0.171 ns | +0.119 ns |
 
-Cyclone V resource utilization: 38,224 / 41,910 ALMs (91.2%), 483 / 553 M10K blocks (87.3%), 46 / 112 DSP blocks (41.1%), 0 MLAB bits, 70.0% peak interconnect.
+Cyclone V resource utilization: 38,224 / 41,910 ALMs (91.2%), 47,818 registers, 483 / 553 M10K blocks (87.3%), 46 / 112 DSP blocks (41.1%), 0 MLAB bits, 70.0% peak interconnect.

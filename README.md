@@ -23,6 +23,7 @@ Measured on Quartus Prime 17.0.2 Lite Edition (seed 6) with full 4-corner TimeQu
 | Metric | Used | Available | Utilization |
 | --- | ---: | ---: | ---: |
 | ALMs | 38,224 | 41,910 | 91.2% |
+| Registers | 47,818 | — | — |
 | M10K blocks | 483 | 553 | 87.3% |
 | DSP blocks | 46 | 112 | 41.1% |
 | MLAB bits | 0 | — | 0.0% |
@@ -51,4 +52,4 @@ All Setup, Hold, Recovery, Removal, and Minimum Pulse Width checks pass with 0.0
 
 ## Attribution and License
 
-Built on upstream `MiSTer-devel/IBMRS6K7248_MiSTer` and the `JTOPL` FM synthesizer by Jose Tejada (jotego). Because `JTOPL` is licensed under GPL-3.0, the combined core is distributed under GPL-3.0-or-later. See `LICENSE` and `Readme.md` for full upstream setup instructions and OS installation notes.
+Built on upstream `MiSTer-devel/IBMRS6K7248_MiSTer` and the `JTOPL` FM synthesizer by Jose Tejada (jotego). Because `JTOPL` is licensed under GPL-3.0, the combined core is distributed under GPL-3.0-or-later. See `LICENSE` and `docs/UPSTREAM_README.md` for full upstream setup instructions and OS installation notes.
