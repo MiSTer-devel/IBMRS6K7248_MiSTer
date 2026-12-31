@@ -61,8 +61,8 @@ localparam logic [2:0]  DISK_ID    = 3'd0;
 localparam logic [2:0]  P_DOUT     = 3'b000, P_DIN = 3'b001, P_CMD = 3'b010, P_STAT = 3'b011;
 localparam int unsigned LATENCY_US = 2000;
 localparam int unsigned BLK_LAT_US = 20;
-localparam logic [31:0] LAT_CYC    = 32'(CLK_HZ / 1_000_000) * 32'(LATENCY_US);
-localparam logic [31:0] BLK_CYC    = 32'(CLK_HZ / 1_000_000) * 32'(BLK_LAT_US);
+localparam logic [18:0] LAT_CYC    = 19'((CLK_HZ / 1_000_000) * LATENCY_US);
+localparam logic [18:0] BLK_CYC    = 19'((CLK_HZ / 1_000_000) * BLK_LAT_US);
 localparam logic [4:0]  DEF_HEADS  = 5'd16;
 localparam logic [7:0]  DEF_SPT    = 8'd63;
 localparam logic [12:0] DEF_SPC    = 13'd1008;
@@ -82,10 +82,10 @@ logic        chs_init;
 logic [12:0] cur_spc;
 logic [15:0] cyls_id, cur_cyls;
 logic [31:0] cur_cap, blocks_q;
-logic        geom_prep, geom_run;
+logic        geom_prep, geom_run, div_pass;
 logic [5:0]  div_cnt;
-logic [31:0] div0_n, div0_q, div1_n, div1_q;
-logic [12:0] div0_r, div1_r;
+logic [31:0] div_n, div_q;
+logic [12:0] div_r;
 wire         geom_busy = geom_prep | geom_run;
 
 wire        chs_bad = (snum == 8'd0) || (snum > cur_spt) || ({1'b0, drv[3:0]} >= cur_heads);
@@ -110,8 +110,8 @@ logic [13:0] tptr;
 logic [31:0] acc;
 logic [3:0]  ci;
 logic [7:0]  stat_b, idw;
-logic [31:0] lat_cnt;
-wire         lat_ok = (lat_cnt == 32'd0);
+logic [18:0] lat_cnt;
+wire         lat_ok = (lat_cnt == 19'd0);
 
 // 16 KB (32-sector) data buffer in M10K
 (* ramstyle = "M10K" *) logic [31:0] buf_mem [4096];
@@ -246,9 +246,9 @@ always_ff @(posedge clk) begin
 	ack   <= 1'b0;
 	i_sel <= 1'b0;
 
-	if (lat_cnt != 32'd0) lat_cnt <= lat_cnt - 32'd1;
+	if (lat_cnt != 19'd0) lat_cnt <= lat_cnt - 19'd1;
 
-	// ---- Sequential geometry divider (blocks / 1008 and blocks / (cur_heads * cur_spt))
+	// ---- Single 2-pass sequential geometry divider (pass 0: / 1008; pass 1: / cur_spc)
 	if (geom_prep) begin
 		cur_spc   <= (cur_heads[0] ? {5'd0, cur_spt}          : 13'd0) +
 		             (cur_heads[1] ? {4'd0, cur_spt, 1'b0}    : 13'd0) +
@@ -256,45 +256,43 @@ always_ff @(posedge clk) begin
 		             (cur_heads[3] ? {2'd0, cur_spt, 3'b000}  : 13'd0) +
 		             (cur_heads[4] ? {1'd0, cur_spt, 4'b0000} : 13'd0);
 		blocks_q  <= blocks;
-		div0_n    <= blocks;
-		div1_n    <= blocks;
-		div0_q    <= 32'd0;
-		div1_q    <= 32'd0;
-		div0_r    <= 13'd0;
-		div1_r    <= 13'd0;
+		div_n     <= blocks;
+		div_q     <= 32'd0;
+		div_r     <= 13'd0;
 		div_cnt   <= 6'd32;
+		div_pass  <= 1'b0;
 		geom_prep <= 1'b0;
 		geom_run  <= 1'b1;
 	end else if (geom_run) begin
 		if (div_cnt != 6'd0) begin
-			logic [13:0] r0_sh, r1_sh;
-			r0_sh  = {div0_r, div0_n[31]};
-			r1_sh  = {div1_r, div1_n[31]};
-			div0_n <= {div0_n[30:0], 1'b0};
-			div1_n <= {div1_n[30:0], 1'b0};
-			if (r0_sh >= {1'b0, DEF_SPC}) begin
-				div0_r <= 13'(r0_sh - {1'b0, DEF_SPC});
-				div0_q <= {div0_q[30:0], 1'b1};
+			logic [13:0] r_sh;
+			logic [12:0] d_spc;
+			r_sh  = {div_r, div_n[31]};
+			d_spc = div_pass ? cur_spc : DEF_SPC;
+			div_n <= {div_n[30:0], 1'b0};
+			if (r_sh >= {1'b0, d_spc}) begin
+				div_r <= 13'(r_sh - {1'b0, d_spc});
+				div_q <= {div_q[30:0], 1'b1};
 			end else begin
-				div0_r <= r0_sh[12:0];
-				div0_q <= {div0_q[30:0], 1'b0};
-			end
-			if (r1_sh >= {1'b0, cur_spc}) begin
-				div1_r <= 13'(r1_sh - {1'b0, cur_spc});
-				div1_q <= {div1_q[30:0], 1'b1};
-			end else begin
-				div1_r <= r1_sh[12:0];
-				div1_q <= {div1_q[30:0], 1'b0};
+				div_r <= r_sh[12:0];
+				div_q <= {div_q[30:0], 1'b0};
 			end
 			div_cnt <= div_cnt - 6'd1;
+		end else if (!div_pass && chs_init) begin
+			cyls_id  <= (div_q > 32'd16383) ? 16'd16383 : div_q[15:0];
+			div_n    <= blocks_q;
+			div_q    <= 32'd0;
+			div_r    <= 13'd0;
+			div_cnt  <= 6'd32;
+			div_pass <= 1'b1;
 		end else begin
-			cyls_id <= (div0_q > 32'd16383) ? 16'd16383 : div0_q[15:0];
-			if (div1_q > (chs_init ? 32'd65535 : 32'd16383)) begin
+			if (!div_pass) cyls_id <= (div_q > 32'd16383) ? 16'd16383 : div_q[15:0];
+			if (div_q > (chs_init ? 32'd65535 : 32'd16383)) begin
 				cur_cyls <= chs_init ? 16'd65535 : 16'd16383;
 				cur_cap  <= (chs_init ? {3'd0, cur_spc, 16'd0} : {5'd0, cur_spc, 14'd0}) - {19'd0, cur_spc};
 			end else begin
-				cur_cyls <= div1_q[15:0];
-				cur_cap  <= blocks_q - {19'd0, div1_r};
+				cur_cyls <= div_q[15:0];
+				cur_cap  <= blocks_q - {19'd0, div_r};
 			end
 			geom_run <= 1'b0;
 		end
@@ -700,7 +698,7 @@ always_ff @(posedge clk) begin
 	if (reset || !en) begin
 		s <= S_IDLE; drq <= 1'b0; bsy_s <= 1'b0; drdy <= 1'b1; errb <= 1'b0; err <= 8'h01;
 		features <= 8'h00; snum <= 8'h01; scnt <= 8'h01; cyl_l <= 8'h00; cyl_h <= 8'h00;
-		ipend <= 1'b0; drv <= 8'h00; nien <= 1'b0; srst <= 1'b0; lat_cnt <= 32'd0;
+		ipend <= 1'b0; drv <= 8'h00; nien <= 1'b0; srst <= 1'b0; lat_cnt <= 19'd0;
 		mult <= 4'd0; wr <= 1'b0; verify <= 1'b0; multi <= 1'b0; is_id <= 1'b0;
 		abort_irq <= 1'b0; abort_sel <= 1'b0; lba <= 32'd0; end_lba <= 28'd0;
 		prep_phase <= 2'd0; prep_cnt <= 4'd0; mul_mc <= 29'd0; mul_mp <= 8'd0;
@@ -709,9 +707,8 @@ always_ff @(posedge clk) begin
 		bra <= 12'd0; idata <= 8'h00;
 		cur_heads <= DEF_HEADS; cur_spt <= DEF_SPT; chs_init <= 1'b0; cur_spc <= DEF_SPC;
 		cyls_id <= 16'd0; cur_cyls <= 16'd0; cur_cap <= 32'd0; blocks_q <= 32'd0;
-		geom_prep <= en & ~reset; geom_run <= 1'b0; div_cnt <= 6'd0;
-		div0_n <= 32'd0; div0_q <= 32'd0; div0_r <= 13'd0;
-		div1_n <= 32'd0; div1_q <= 32'd0; div1_r <= 13'd0;
+		geom_prep <= en & ~reset; geom_run <= 1'b0; div_pass <= 1'b0; div_cnt <= 6'd0;
+		div_n <= 32'd0; div_q <= 32'd0; div_r <= 13'd0;
 	end
 end
 

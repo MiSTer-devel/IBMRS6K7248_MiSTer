@@ -3,8 +3,7 @@
 //  IBMRS6K7248 - the S3 Vision864's graphics engine (the 8514's), phase 2
 //
 //  The 8514 drawing engine as the 864 has it, at 8, 16 and 32 bits a pixel
-//  (CR50 bits 5:4; docs/s3_design.md 1.9, 4.7; the command semantics from
-//  MAME's ibm8514a.cpp and 86Box's vid_s3.c):
+//  (CR50 bits 5:4; docs/s3_design.md 1.9, 4.7; S3 Vision864 databook):
 //
 //    - CMD 2000, lines: Bresenham (ERR_TERM, the axial step in DESTY_AXSTP,
 //      the diagonal in DESTX_DIASTP, MAJ_AXIS_PCNT + 1 pixels, INC_X, INC_Y,
@@ -17,7 +16,7 @@
 //    - CMD 4000, rectangles; C000, BitBLTs (source CUR_X/CUR_Y, destination
 //      DESTX/DESTY); E000, pattern fills (an 8 x 8 source at CUR_X/CUR_Y,
 //      aligned to the screen: a destination pixel takes the pattern's pixel
-//      (x & 7, y & 7), as 86Box's vid_s3.c; OS/2's 864gradd draws a brush as
+//      (x & 7, y & 7); OS/2's 864gradd draws a brush as
 //      one fill per clip rectangle and relies on it); in any direction;
 //    - the 16 mixes with the four sources (background colour, foreground
 //      colour, CPU data, display memory); PIX_CNTL: the foreground mix
@@ -104,39 +103,41 @@ logic [15:0] cmd_w;                   // the last command written (short strokes
 logic [31:0] bkgd, frgd, wrt_mask, rd_mask, color_cmp;
 logic [7:0]  bkgd_mix, frgd_mix;
 logic [11:0] min_axis, sc_t, sc_l, sc_b, sc_r, pix_cntl, mult_misc;
-logic [7:0]  lo [64];                 // each register's low byte, until its high byte comes
+logic [7:0]  lo [16];                 // each 8514 register's low byte (0x20-0x2F), until its high byte comes
 // the position a command leaves (from the engine below)
 logic        upd;
 logic [11:0] upd_x, upd_y;
 wire         hi_half;
+wire [3:0]   r_lo_a  = r_idx[3:0];
+wire [15:0]  r_word  = {r_data, lo[r_lo_a]};
 
 always_ff @(posedge clk) begin
 	if (upd) begin cur_x <= {4'd0, upd_x}; cur_y <= {4'd0, upd_y}; end
-	if (r_we & ~r_hi) lo[r_idx] <= r_data;
+	if (r_we & ~r_hi & (r_idx[5:4] == 2'b10)) lo[r_lo_a] <= r_data;
 	if (r_we & r_hi) begin
 		case (r_idx)
-			6'h20: cur_y  <= {r_data, lo[r_idx]};
-			6'h21: cur_x  <= {r_data, lo[r_idx]};
-			6'h22: dest_y <= {r_data, lo[r_idx]};
-			6'h23: dest_x <= {r_data, lo[r_idx]};
-			6'h24: err_t  <= {r_data, lo[r_idx]};
-			6'h25: maj    <= {r_data, lo[r_idx]};
-			6'h26: cmd_w  <= {r_data, lo[r_idx]};
-			6'h28: if (hi_half) bkgd[31:16] <= {r_data, lo[r_idx]};      else bkgd[15:0] <= {r_data, lo[r_idx]};
-			6'h29: if (hi_half) frgd[31:16] <= {r_data, lo[r_idx]};      else frgd[15:0] <= {r_data, lo[r_idx]};
-			6'h2A: if (hi_half) wrt_mask[31:16] <= {r_data, lo[r_idx]};  else wrt_mask[15:0] <= {r_data, lo[r_idx]};
-			6'h2B: if (hi_half) rd_mask[31:16] <= {r_data, lo[r_idx]};   else rd_mask[15:0] <= {r_data, lo[r_idx]};
-			6'h2C: if (hi_half) color_cmp[31:16] <= {r_data, lo[r_idx]}; else color_cmp[15:0] <= {r_data, lo[r_idx]};
-			6'h2D: bkgd_mix  <= lo[r_idx];
-			6'h2E: frgd_mix  <= lo[r_idx];
+			6'h20: cur_y  <= r_word;
+			6'h21: cur_x  <= r_word;
+			6'h22: dest_y <= r_word;
+			6'h23: dest_x <= r_word;
+			6'h24: err_t  <= r_word;
+			6'h25: maj    <= r_word;
+			6'h26: cmd_w  <= r_word;
+			6'h28: if (hi_half) bkgd[31:16] <= r_word;      else bkgd[15:0] <= r_word;
+			6'h29: if (hi_half) frgd[31:16] <= r_word;      else frgd[15:0] <= r_word;
+			6'h2A: if (hi_half) wrt_mask[31:16] <= r_word;  else wrt_mask[15:0] <= r_word;
+			6'h2B: if (hi_half) rd_mask[31:16] <= r_word;   else rd_mask[15:0] <= r_word;
+			6'h2C: if (hi_half) color_cmp[31:16] <= r_word; else color_cmp[15:0] <= r_word;
+			6'h2D: bkgd_mix  <= lo[r_lo_a];
+			6'h2E: frgd_mix  <= lo[r_lo_a];
 			6'h2F: case (r_data[7:4])               // MULTIFUNC: the index in 15:12
-				4'h0: min_axis  <= {r_data[3:0], lo[r_idx]};
-				4'h1: sc_t      <= {r_data[3:0], lo[r_idx]};
-				4'h2: sc_l      <= {r_data[3:0], lo[r_idx]};
-				4'h3: sc_b      <= {r_data[3:0], lo[r_idx]};
-				4'h4: sc_r      <= {r_data[3:0], lo[r_idx]};
-				4'hA: pix_cntl  <= {r_data[3:0], lo[r_idx]};
-				4'hE: mult_misc <= {r_data[3:0], lo[r_idx]};
+				4'h0: min_axis  <= r_word[11:0];
+				4'h1: sc_t      <= r_word[11:0];
+				4'h2: sc_l      <= r_word[11:0];
+				4'h3: sc_b      <= r_word[11:0];
+				4'h4: sc_r      <= r_word[11:0];
+				4'hA: pix_cntl  <= r_word[11:0];
+				4'hE: mult_misc <= r_word[11:0];
 				default: ;
 			endcase
 			default: ;
@@ -211,11 +212,13 @@ wire  [7:0] mixr     = use_fg ? frgd_mix : bkgd_mix;
 wire  [3:0] fn       = mixr[3:0];
 wire  [1:0] srcsel   = mixr[6:5];
 // functions that do not read the destination: 1 (0), 2 (1), 4 (~S), 7 (S)
-wire        need_dst = !(fn == 4'h1 || fn == 4'h2 || fn == 4'h4 || fn == 4'h7) || (wrt_mask & pmask) != pmask;
-// the pixels' addresses
-wire [20:0] d_off    = 21'(y) * 21'(pitch) + (21'(x) << psz);
-wire [20:0] s_off    = 21'(sy) * 21'(pitch) + (21'(sx) << psz);
-wire [20:0] m_off    = sources ? s_off : d_off;          // the display-memory source
+wire        need_dst   = !(fn == 4'h1 || fn == 4'h2 || fn == 4'h4 || fn == 4'h7) || (wrt_mask & pmask) != pmask;
+// Single shared pixel byte-offset calculator across source and destination states
+wire        use_src_xy = sources && (g == G_MSRC || g == G_SRC_RD);
+wire [11:0] ax         = use_src_xy ? sx : x;
+wire [11:0] ay         = use_src_xy ? sy : y;
+wire [20:0] pix_off    = 21'(ay) * 21'(pitch) + (21'(ax) << psz);
+logic [1:0] v_lane;
 // clipped by the scissors
 wire        in_clip  = x >= sc_l && x <= sc_r && y >= sc_t && y <= sc_b;
 // a line's or vector's last pixel with the last pixel off
@@ -268,7 +271,6 @@ assign rd_valid = g == G_RDOUT;
 
 wire [31:0] result = mix(fn, src, dst);
 wire [31:0] wpix   = (result & wrt_mask) | (dst & ~wrt_mask);
-wire [1:0]  lane   = d_off[1:0];
 // a pixel at lane l of a VRAM word (the word's lowest address in bits 31:24)
 function automatic logic [31:0] vpix(input logic [31:0] w, input logic [1:0] l, input logic [31:0] m);
 	vpix = bswap(w << (6'd8 * l)) & m;
@@ -295,12 +297,12 @@ always_ff @(posedge clk) begin
 	case (g)
 		G_IDLE: begin
 			if (start_cmd) begin
-				c     <= {r_data, lo[6'h26]};
+				c     <= {r_data, lo[4'h6]};
 				ssv   <= 1'b0;
 				err   <= sx14(err_t);
 				dbits <= 6'd0;
 				rcnt  <= 3'd0;
-				vdraw <= lo[6'h26][4];
+				vdraw <= lo[4'h6][4];
 				w0    <= maj[11:0];
 				n_x   <= maj[11:0];
 				n_y   <= min_axis;
@@ -313,8 +315,8 @@ always_ff @(posedge clk) begin
 				sy0   <= cur_y[11:0];
 				case (r_data[7:5])
 					3'b001: begin                                    // a line
-						kind <= lo[6'h26][3] ? K_VEC : K_LINE;
-						vdir <= lo[6'h26][7:5];
+						kind <= lo[4'h6][3] ? K_VEC : K_LINE;
+						vdir <= lo[4'h6][7:5];
 						n_y  <= 12'd0;
 						g    <= G_PIX;
 					end
@@ -337,7 +339,7 @@ always_ff @(posedge clk) begin
 				c     <= cmd_w;
 				ssv   <= 1'b1;
 				kind  <= K_VEC;
-				ssv_q <= cmd_w[12] ? {lo[6'h27], r_data} : {r_data, lo[6'h27]};
+				ssv_q <= cmd_w[12] ? {lo[4'h7], r_data} : {r_data, lo[4'h7]};
 				ssv_n <= 2'd2;
 				x     <= cur_x[11:0];
 				y     <= cur_y[11:0];
@@ -366,19 +368,20 @@ always_ff @(posedge clk) begin
 			end
 		end
 		G_DATA: if (pt_valid) begin                      // after what is left of the last (a pixel across transfers)
-			dbuf  <= (dbits == 6'd0 ? 32'd0 : dbuf) | (pt_ord >> dbits);
+			dbuf  <= (dbits == 6'd0 ? 32'd0 : dbuf) | (pt_ord >> {dbits[4:3], 3'b000});
 			dbits <= dbits + (bus == 2'd0 ? 6'd8 : bus == 2'd1 ? 6'd16 : 6'd32);
 			g     <= G_PIX;
 		end
 		G_MSRC: begin                                    // display memory picks the mix: read its pixel
 			v_req  <= 1'b1;
 			v_we   <= 1'b0;
-			v_addr <= m_off[20:2];
+			v_addr <= pix_off[20:2];
+			v_lane <= pix_off[1:0];
 			g      <= G_MSRC_W;
 		end
 		G_MSRC_W: if (v_ack) begin
 			v_req  <= 1'b0;
-			use_fg <= (vpix(v_rdata, m_off[1:0], pmask) & rd_mask) == (rd_mask & pmask);
+			use_fg <= (vpix(v_rdata, v_lane, pmask) & rd_mask) == (rd_mask & pmask);
 			g      <= G_SRC_RD;
 		end
 		G_SRC_RD: begin
@@ -390,7 +393,8 @@ always_ff @(posedge clk) begin
 				default: begin
 					v_req  <= 1'b1;
 					v_we   <= 1'b0;
-					v_addr <= m_off[20:2];
+					v_addr <= pix_off[20:2];
+					v_lane <= pix_off[1:0];
 					g      <= G_SRC_W;
 				end
 			endcase
@@ -402,28 +406,28 @@ always_ff @(posedge clk) begin
 		end
 		G_SRC_W: if (v_ack) begin
 			v_req <= 1'b0;
-			src   <= vpix(v_rdata, m_off[1:0], pmask);
+			src   <= vpix(v_rdata, v_lane, pmask);
 			g     <= G_DST_RD;
 		end
 		G_DST_RD: begin
+			v_addr <= pix_off[20:2];
+			v_lane <= pix_off[1:0];
 			if (rd_cmd) begin                            // an image read: every pixel, clipped or not
 				v_req  <= 1'b1;
 				v_we   <= 1'b0;
-				v_addr <= d_off[20:2];
 				g      <= G_DST_W;
 			end
 			else if (!in_clip || !vdraw || !wrt || lpo_skip || !cc_pass) g <= G_NEXT;
 			else if (need_dst) begin
 				v_req  <= 1'b1;
 				v_we   <= 1'b0;
-				v_addr <= d_off[20:2];
 				g      <= G_DST_W;
 			end
 			else g <= G_WR;
 		end
 		G_DST_W: if (v_ack) begin
 			v_req <= 1'b0;
-			dst   <= vpix(v_rdata, lane, pmask);
+			dst   <= vpix(v_rdata, v_lane, pmask);
 			g     <= rd_cmd ? G_RDPACK : G_WR;
 		end
 		G_RDPACK: begin
@@ -445,9 +449,8 @@ always_ff @(posedge clk) begin
 		G_WR: begin
 			v_req   <= 1'b1;
 			v_we    <= 1'b1;
-			v_addr  <= d_off[20:2];
-			v_be    <= (psz == 2'd0 ? 4'b1000 : psz == 2'd1 ? 4'b1100 : 4'b1111) >> lane;
-			v_wdata <= bswap(need_dst ? wpix : result) >> (6'd8 * lane);
+			v_be    <= (psz == 2'd0 ? 4'b1000 : psz == 2'd1 ? 4'b1100 : 4'b1111) >> v_lane;
+			v_wdata <= bswap(need_dst ? wpix : result) >> (6'd8 * v_lane);
 			g       <= G_WR_W;
 		end
 		G_WR_W: if (v_ack) begin
