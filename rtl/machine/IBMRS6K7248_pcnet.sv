@@ -3,8 +3,7 @@
 //  IBMRS6K7248 - the AMD Am79C970 PCnet-PCI Ethernet controller (PCI device 12)
 //
 //  The planar's 10 Mb/s Ethernet as the firmware's driver (PCI_C970) and
-//  AIX's see it; the semantics from QEMU's hw/net/pcnet.c and pcnet-pci.c
-//  (the AIX `ent` driver runs on them), its chip ID too (a 79C970A's).
+//  AIX's `ent` driver see it (AMD Am79C970A PCnet-PCI II datasheet, PID #19436).
 //
 //  The host side: PCI configuration (as the 53C810's), BAR0's 32 bytes of
 //  I/O: the address PROM at 00-0F, then RDP / RAP / RESET / BDP as 16-bit
@@ -37,7 +36,7 @@
 //
 //  Not done: the FIFO watermarks, the MII, the EEPROM interface, the
 //  suspend and sleep modes, retries and collisions (the wire never fails),
-//  BSWP (as QEMU: the MPC105 keeps bytes at their addresses), the memory
+//  BSWP (the MPC105 keeps bytes at their addresses), the memory
 //  BAR's decode.
 //
 //============================================================================
@@ -212,7 +211,6 @@ logic [7:0]  aprom [16];
 logic        aprom_w;                                  // the PROM written by software (BCR2 APROMWE)
 
 wire         ss32   = ssize32;
-wire [4:0]   dsz    = swstyle == 8'd0 ? 5'd8 : 5'd16;  // a descriptor's bytes
 // the PROM: the MAC, 00 00, 00, 11, 00 00, the checksum (bytes 0-B and E-F), 'W' 'W'
 logic [15:0] aprom_sum;
 always_comb begin
@@ -269,7 +267,7 @@ function automatic logic [15:0] csr_rd(input logic [6:0] n);
 		7'd74:  csr_rd = 16'(tlen - {1'b0, tx_idx});
 		7'd76:  csr_rd = 16'(rlen);
 		7'd78:  csr_rd = 16'(tlen);
-		7'd88:  csr_rd = 16'h1003;                             // the chip ID: 79C970A (QEMU's)
+		7'd88:  csr_rd = 16'h1003;                             // Am79C970A chip ID
 		7'd89:  csr_rd = 16'h0262;
 		7'd112: csr_rd = csr112;
 		default: csr_rd = (n >= 7'd16 && n <= 7'd47) ? cst_q : 16'h0;      // (n is RAP: csr_v)
@@ -323,10 +321,10 @@ function automatic logic [7:0] be8(input logic [31:0] a);  be8  = 8'b1000_0000 >
 function automatic logic [7:0] be16(input logic [31:0] a); be16 = 8'b1100_0000 >> a[2:0]; endfunction
 function automatic logic [7:0] be32(input logic [31:0] a); be32 = a[2] ? 8'h0F : 8'hF0; endfunction
 
-// the init block's words, a descriptor's words
-logic [31:0] iw [7];
+// a descriptor's words
 logic [2:0]  wi;                                       // the word being read
 logic [31:0] dw0, dw1, dw2;
+wire  [31:0] d_le     = le32(drd, da[2]);
 // a descriptor's fields as the software style places them
 wire [31:0] d_badr   = swstyle == 8'd0 ? {csr2[15:8], dw0[23:0]} : swstyle == 8'd3 ? dw2 : dw0;
 wire [15:0] d_status = swstyle == 8'd0 ? {dw0[31:24], 8'h00} : dw1[31:16];
@@ -343,7 +341,8 @@ logic [10:0] f_pos;                                    // the next byte
 logic        f_lb;                                     // a loopback frame (from the transmit buffer)
 logic [5:0]  f_hash;
 logic        gathering;                                // between STP and ENP
-logic [31:0] crc, crc_h;                               // the frame's CRC so far; after the address (the hash)
+logic [31:0] crc;                                      // the frame's CRC so far
+logic [5:0]  crc_h;                                    // top 6 bits after destination MAC (logical filter hash)
 logic [47:0] dst;
 logic        is_pa, is_bc, is_la;
 logic        first_d;                                  // the frame's first receive descriptor
@@ -353,13 +352,19 @@ logic [63:0] acc;                                      // a doubleword being fil
 logic [7:0]  acc_be;
 logic        lb_pend;                                  // a loopback frame waits to be received
 logic [10:0] lb_len;
-logic [31:0] lb_fcs, lb_hash;
+logic [31:0] lb_fcs;
+logic [5:0]  lb_hash;
 logic [16:0] poll_n;                                   // the transmit poll's timer
 logic        poll_due;
 logic        init_req, strt_req;
 logic [31:0] desc_a, prev_a;                           // the current descriptor's address, the one before
 logic        prev_first;
 logic        err_d;
+
+wire [8:0]  rx_next  = (rx_idx == 9'(rlen - 10'd1)) ? 9'd0 : rx_idx + 9'd1;
+wire [8:0]  ring_idx = (e == E_TX) ? tx_idx : (e == E_RXDONE) ? rx_next : rx_idx;
+wire [31:0] ring_off = (swstyle == 8'd0) ? {20'd0, ring_idx, 3'b000} : {19'd0, ring_idx, 4'b0000};
+wire [31:0] ring_adr = ((e == E_TX) ? tdra : rdra) + ring_off;
 
 // one CRC-32 (reflected) step over a byte
 function automatic logic [31:0] crc8(input logic [31:0] c, input logic [7:0] b);
@@ -541,7 +546,7 @@ always_ff @(posedge clk) begin
 			else if (lb_pend && bm_on) begin                   // a loopback frame comes back first
 				f_lb   <= 1'b1;
 				f_len  <= lb_len + 11'd4;
-				f_hash <= lb_hash[31:26];
+				f_hash <= lb_hash;
 				e      <= (rxon && !drx) ? E_RX : E_RXDROP;
 			end
 			else if ((tdmd_b || poll_due) && txon && bm_on && !tx_busy) begin
@@ -579,31 +584,38 @@ always_ff @(posedge clk) begin
 			dwe <= 1'b0; dbe <= 8'hFF; e_ret <= E_INIT_N; e <= E_DMA;
 		end
 		E_INIT_N: begin
-			iw[wi] <= le32(drd, da[2]);
+			case (wi)
+				3'd0: begin
+					csr15 <= d_le[15:0];
+					if (ss32) begin
+						rlen_c <= d_le[23:20];
+						tlen_c <= d_le[31:28];
+						rlen   <= d_le[23:20] < 4'd9 ? 10'(10'd1 << d_le[23:20]) : 10'd512;
+						tlen   <= d_le[31:28] < 4'd9 ? 10'(10'd1 << d_le[31:28]) : 10'd512;
+					end else begin
+						padr_r[0] <= d_le[31:16];
+					end
+				end
+				3'd1: if (ss32) begin padr_r[0] <= d_le[15:0]; padr_r[1] <= d_le[31:16]; end
+				      else      begin padr_r[1] <= d_le[15:0]; padr_r[2] <= d_le[31:16]; end
+				3'd2: if (ss32) padr_r[2]   <= d_le[15:0]; else ladrf[31:0]  <= d_le;
+				3'd3: if (ss32) ladrf[31:0] <= d_le;       else ladrf[63:32] <= d_le;
+				3'd4: if (ss32) ladrf[63:32] <= d_le;
+				      else begin
+				          rlen_c <= {1'b0, d_le[31:29]};
+				          rlen   <= 10'(10'd1 << d_le[31:29]);
+				          rdra   <= {csr2[15:8], d_le[23:0]};
+				      end
+				3'd5: if (ss32) rdra <= d_le;
+				      else begin
+				          tlen_c <= {1'b0, d_le[31:29]};
+				          tlen   <= 10'(10'd1 << d_le[31:29]);
+				          tdra   <= {csr2[15:8], d_le[23:0]};
+				      end
+				default: if (ss32) tdra <= d_le;
+			endcase
 			if (wi != 3'd6) begin wi <= wi + 3'd1; e <= E_INIT; end
 			else begin
-				if (ss32) begin
-					csr15    <= iw[0][15:0];
-					rlen_c   <= iw[0][23:20];
-					tlen_c   <= iw[0][31:28];
-					rlen     <= iw[0][23:20] < 4'd9 ? 10'(10'd1 << iw[0][23:20]) : 10'd512;
-					tlen     <= iw[0][31:28] < 4'd9 ? 10'(10'd1 << iw[0][31:28]) : 10'd512;
-					padr_r[0] <= iw[1][15:0]; padr_r[1] <= iw[1][31:16]; padr_r[2] <= iw[2][15:0];
-					ladrf    <= {iw[4], iw[3]};
-					rdra     <= iw[5];
-					tdra     <= le32(drd, da[2]);                   // (word 6: this one)
-				end
-				else begin
-					csr15    <= iw[0][15:0];
-					padr_r[0] <= iw[0][31:16]; padr_r[1] <= iw[1][15:0]; padr_r[2] <= iw[1][31:16];
-					ladrf    <= {iw[3], iw[2]};
-					rlen_c   <= {1'b0, iw[4][31:29]};
-					tlen_c   <= {1'b0, iw[5][31:29]};
-					rlen     <= 10'(10'd1 << iw[4][31:29]);
-					tlen     <= 10'(10'd1 << iw[5][31:29]);
-					rdra     <= {csr2[15:8], iw[4][23:0]};
-					tdra     <= {csr2[15:8], iw[5][23:0]};
-				end
 				rx_idx    <= 9'd0;
 				tx_idx    <= 9'd0;
 				gathering <= 1'b0;
@@ -617,7 +629,7 @@ always_ff @(posedge clk) begin
 
 		// ---- transmit: the current descriptor's words ----
 		E_TX: begin
-			desc_a <= tdra + 32'(tx_idx) * 32'(dsz);
+			desc_a <= ring_adr;
 			wi     <= 3'd0;
 			e      <= E_TXD;
 		end
@@ -626,9 +638,9 @@ always_ff @(posedge clk) begin
 		end
 		E_TXD_N: begin
 			case (wi)
-				3'd0:    dw0 <= le32(drd, da[2]);
-				3'd1:    dw1 <= le32(drd, da[2]);
-				default: dw2 <= le32(drd, da[2]);
+				3'd0:    dw0 <= d_le;
+				3'd1:    dw1 <= d_le;
+				default: dw2 <= d_le;
 			endcase
 			if (wi != d_last) begin wi <= wi + 3'd1; e <= E_TXD; end
 			else e <= E_TXOWN;
@@ -661,12 +673,16 @@ always_ff @(posedge clk) begin
 			if (b_left == 13'd0) e <= E_TXSTAT;
 			else begin
 				if (f_len != 11'h7FF) begin                     // (a frame longer than the buffer is cut)
+					logic [7:0]  tx_b;
+					logic [31:0] crc_n;
+					tx_b   = drd[63 - 8 * b_a[2:0] -: 8];
+					crc_n  = crc8(crc, tx_b);
 					txb_we <= 1'b1;
 					txb_wa <= f_len;
-					txb_d  <= drd[63 - 8 * b_a[2:0] -: 8];
+					txb_d  <= tx_b;
 					f_len  <= f_len + 11'd1;
-					crc    <= crc8(crc, drd[63 - 8 * b_a[2:0] -: 8]);
-					if (f_len == 11'd5) crc_h <= crc8(crc, drd[63 - 8 * b_a[2:0] -: 8]);
+					crc    <= crc_n;
+					if (f_len == 11'd5) crc_h <= crc_n[31:26];
 				end
 				b_a    <= b_a + 32'd1;
 				b_left <= b_left - 13'd1;
@@ -727,7 +743,7 @@ always_ff @(posedge clk) begin
 				e <= E_RXDROP;
 			else begin
 				first_d <= 1'b1;
-				desc_a  <= rdra + 32'(rx_idx) * 32'(dsz);
+				desc_a  <= ring_adr;
 				wi      <= 3'd0;
 				e       <= E_RXD;
 			end
@@ -738,9 +754,9 @@ always_ff @(posedge clk) begin
 		end
 		E_RXD_N: begin
 			case (wi)
-				3'd0:    dw0 <= le32(drd, da[2]);
-				3'd1:    dw1 <= le32(drd, da[2]);
-				default: dw2 <= le32(drd, da[2]);
+				3'd0:    dw0 <= d_le;
+				3'd1:    dw1 <= d_le;
+				default: dw2 <= d_le;
 			endcase
 			if (wi != d_last) begin wi <= wi + 3'd1; e <= E_RXD; end
 			else e <= E_RXOWN;
@@ -839,10 +855,10 @@ always_ff @(posedge clk) begin
 		E_RXDONE: begin
 			prev_a     <= desc_a;
 			prev_first <= first_d;
-			rx_idx     <= (rx_idx == 9'(rlen - 10'd1)) ? 9'd0 : rx_idx + 9'd1;
+			rx_idx     <= rx_next;
 			if (f_pos != f_len) begin                           // the frame goes on in the next descriptor
 				first_d <= 1'b0;
-				desc_a  <= rdra + 32'(9'((rx_idx == 9'(rlen - 10'd1)) ? 9'd0 : rx_idx + 9'd1)) * 32'(dsz);
+				desc_a  <= ring_adr;
 				wi      <= 3'd0;
 				e       <= E_RXD;
 			end

@@ -11,8 +11,8 @@
 //  (AA: 55; AB, A9: 00), enabling and disabling either port (AD/AE,
 //  A7/A8), the input and output ports (C0, D0/D1), writing either output
 //  buffer (D2/D3), a byte to the mouse (D4), the reset pulse (FE: rst);
-//  the set 2 to set 1 translation when the command byte asks (QEMU's
-//  table, hw/input/ps2.c); IRQ1 and IRQ12 while the output buffer holds a
+//  the set 2 to set 1 translation when the command byte asks (IBM PC/AT
+//  8042 translation table); IRQ1 and IRQ12 while the output buffer holds a
 //  byte from that port, with a gap of 20 us after each read so the next
 //  byte makes a new edge for the 8259.
 //
@@ -306,9 +306,11 @@ logic        t_held, t_chk;
 logic  [7:0] t_left;
 wire         t_tick = t_div == 24'd0;
 wire         rep_ev = t_held && t_tick && t_left == 8'd0 && !key_ev;
-wire   [8:0] ev_key = key_ev ? ps2_key[8:0] : t_key;
-wire         ev_dn  = key_ev ? ps2_key[9] : 1'b1;
-wire   [7:0] t_per  = 8'((8 + k_rate[2:0]) << k_rate[4:3]);
+wire   [8:0] ev_key  = key_ev ? ps2_key[8:0] : t_key;
+wire         ev_dn   = key_ev ? ps2_key[9] : 1'b1;
+wire   [7:0] ev_set3 = set3(ev_key[8], ev_key[7:0]);
+wire   [7:0] ev_xlat = xlat(ev_key[7:0]) | {~ev_dn, 7'd0};
+wire   [7:0] t_per   = 8'((8 + k_rate[2:0]) << k_rate[4:3]);
 always_ff @(posedge clk) begin
 	t_div <= t_tick ? 24'(TICK - 1) : t_div - 24'd1;
 	if (t_tick && t_left != 8'd0) t_left <= t_left - 8'd1;
@@ -328,7 +330,7 @@ always_ff @(posedge clk) begin
 end
 always_ff @(posedge clk) begin
 	if (ty_we) ty_ram[ty_wa] <= {k_gen, k_lcmd != 8'hFB};
-	ty_q <= ty_ram[set3(ps2_key[8], ps2_key[7:0])];
+	ty_q <= ty_ram[ev_set3];
 end
 
 // queue pushes: up to four bytes for one queue in a cycle, from these (registered, then fed into the
@@ -359,17 +361,15 @@ always_comb begin
 	else if ((key_ev || rep_ev) && k_on && kq_n + 5'(ks_n) <= 5'(QN - 3)) begin
 		if (k_set3 && !cbyte[6]) begin
 			// set 3 (AIX): the code, F0 before it for a release; keys without a set 3 code are dropped
-			logic [7:0] c3;
-			c3 = set3(ev_key[8], ev_key[7:0]);
-			if (c3 != 8'h00) begin
-				if (ev_dn) begin kpush_n = 3'd1; kpush[0] = c3; end
-				else            begin kpush_n = 3'd2; kpush[0] = 8'hF0; kpush[1] = c3; end
+			if (ev_set3 != 8'h00) begin
+				if (ev_dn) begin kpush_n = 3'd1; kpush[0] = ev_set3; end
+				else       begin kpush_n = 3'd2; kpush[0] = 8'hF0; kpush[1] = ev_set3; end
 			end
 		end
 		else if (cbyte[6] || k_set1) begin
 			// translated, or set 1: E0, then the code with bit 7 for a release
-			if (ev_key[8]) begin kpush_n = 3'd2; kpush[0] = 8'hE0; kpush[1] = xlat(ev_key[7:0]) | {~ev_dn, 7'd0}; end
-			else            begin kpush_n = 3'd1; kpush[0] = xlat(ev_key[7:0]) | {~ev_dn, 7'd0}; end
+			if (ev_key[8]) begin kpush_n = 3'd2; kpush[0] = 8'hE0; kpush[1] = ev_xlat; end
+			else           begin kpush_n = 3'd1; kpush[0] = ev_xlat; end
 		end
 		else begin
 			case ({ev_key[8], ev_dn})

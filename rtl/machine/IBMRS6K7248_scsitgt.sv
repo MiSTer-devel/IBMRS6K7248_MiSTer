@@ -125,6 +125,15 @@ module IBMRS6K7248_scsitgt #(
     assign sd_buff_din[0] = h_q;
     assign sd_buff_din[1] = h_q;
     assign sd_buff_din[2] = h_q;
+    // At most one block-device request is active while sd_busy=1; share address/count across slots
+    logic [31:0] sd_lba_r;
+    logic [5:0]  sd_cnt_r;
+    assign sd_lba[0] = sd_lba_r;
+    assign sd_lba[1] = sd_lba_r;
+    assign sd_lba[2] = sd_lba_r;
+    assign sd_blk_cnt[0] = sd_cnt_r;
+    assign sd_blk_cnt[1] = sd_cnt_r;
+    assign sd_blk_cnt[2] = sd_cnt_r;
 
     // ----------------------------------------------------------- state
     typedef enum logic [3:0] {
@@ -153,6 +162,10 @@ module IBMRS6K7248_scsitgt #(
     logic [31:0] x_blocks;               // 512-byte blocks left
     logic [14:0] chunk;                  // bytes left in the buffer chunk
     logic        pending;                // waiting for the buffer byte
+    logic        exec_p1, use_toc_q, ex_toc_bad;
+    logic [7:0]  syn_q;
+    logic [23:0] msf_q;
+    logic [31:0] ex_end;
     logic        hold_seen;
 
     // ------------------------------------------------------------ CD audio
@@ -349,14 +362,16 @@ module IBMRS6K7248_scsitgt #(
                           aud_half, clk_h};
 `endif
 
-    // M:S:F (absolute, +150) to LBA
-    function automatic logic [23:0] msf_lba(input logic [7:0] m, input logic [7:0] sec, input logic [7:0] f);
-        return {16'd0, m} * 24'd4500 + {16'd0, sec} * 24'd75 + {16'd0, f} - 24'd150;
-    endfunction
-
-    wire [31:0] blocks = img_blocks[dev];
     wire        is_cd  = dev == 2'd2;
-    wire [3:0]  bshift = is_cd ? 4'd2 : 4'd0;           // device block = 2^bshift 512-byte blocks
+    logic [31:0] dev_blocks;
+    always_ff @(posedge clk) dev_blocks <= img_blocks[dev];
+    wire [31:0] blocks = dev_blocks;
+
+    // Single shared DSP-backed M:S:F (absolute, +150) -> LBA converter
+    wire [7:0]  msf_m   = (st == T_TRK) ? cdb[6] : cdb[3];
+    wire [7:0]  msf_s   = (st == T_TRK) ? cdb[7] : cdb[4];
+    wire [7:0]  msf_f   = (st == T_TRK) ? cdb[8] : cdb[5];
+    wire [23:0] msf_val = {16'd0, msf_m} * 24'd4500 + {16'd0, msf_s} * 24'd75 + {16'd0, msf_f} - 24'd150;
 
     // a group code's CDB length
     function automatic logic [3:0] cdb_length(input logic [7:0] op);
@@ -382,7 +397,7 @@ module IBMRS6K7248_scsitgt #(
         logic [5:0]  pg;
         logic [15:0] hdr, k;
         op = cdb[0]; i = d_idx; syn = 8'd0;
-        nblk = blocks >> bshift;
+        nblk = is_cd ? {2'b00, blocks[31:2]} : blocks;
         last = nblk - 32'd1;
         case (op)
             8'h12: begin                                         // INQUIRY
@@ -412,9 +427,6 @@ module IBMRS6K7248_scsitgt #(
                 default: ;
             endcase
             8'h43: begin                                         // READ TOC
-                logic [15:0] len, e;
-                logic        msf;
-                msf = cdb[1][1];
                 if (toc_n == 8'd0) begin
                     // no track table: one data track, as the image is long
                     case (i)
@@ -427,23 +439,14 @@ module IBMRS6K7248_scsitgt #(
                 end else begin
                     // header {length, first, last}, then rt_nd entries from rt_first
                     // (format 1: the first track's only), each {0, ADR/control,
-                    // track, 0, address}; toc_q is the entry of this byte
+                    // track, 0, address}; toc_q bytes are muxed in toc_byte
+                    logic [15:0] len;
                     len = 16'd2 + {5'd0, rt_nd, 3'd0};
-                    e = i - 16'd4;
                     if (i < 4) case (i)
                         0: syn = len[15:8]; 1: syn = len[7:0];
                         2: syn = (cdb[9][7:6] == 2'd1 || cdb[2][3:0] == 4'd1) ? 8'd1 : toc_first;
                         3: syn = (cdb[9][7:6] == 2'd1 || cdb[2][3:0] == 4'd1) ? 8'd1 : toc_first + toc_n - 8'd1;
                         default: ;
-                    endcase
-                    else case (e[2:0])
-                        3'd1: syn = toc_q[63:56];
-                        3'd2: syn = toc_q[55:48];
-                        3'd4: syn = 8'd0;
-                        3'd5: syn = msf ? toc_q[47:40] : toc_q[23:16];
-                        3'd6: syn = msf ? toc_q[39:32] : toc_q[15:8];
-                        3'd7: syn = msf ? toc_q[31:24] : toc_q[7:0];
-                        default: syn = 8'd0;
                     endcase
                 end
             end
@@ -466,60 +469,59 @@ module IBMRS6K7248_scsitgt #(
                     default: ;
                 endcase
             end
-            8'h1A, 8'h5A: begin                                  // MODE SENSE(6) / (10)
+            8'h1A, 8'h5A: if (i[15:7] == 9'd0) begin             // MODE SENSE(6) / (10)
+                logic [6:0] i7, hdr7, total7, pi7, po7;
+                logic [7:0] pcode;
                 ms10 = op == 8'h5A;
                 pg = cdb[2][5:0];
-                hdr = ms10 ? 16'd8 : 16'd4;
+                i7 = i[6:0];
+                hdr7 = ms10 ? 7'd8 : 7'd4;
                 // header, block descriptor (8), then page 1 (12), 3 (24), 4 (24), 8 (12)
-                if (i < hdr) begin
-                    logic [15:0] total;
-                    total = hdr + 16'd8 + ((pg == 6'h3F) ? (is_cd ? 16'd88 : 16'd72) : (pg == 6'h01 || pg == 6'h08) ? 16'd12 :
-                                           (pg == 6'h03 || pg == 6'h04) ? 16'd24 : (pg == 6'h0E) ? 16'd16 : 16'd0);
-                    if (!ms10) case (i)
-                        0: syn = total[7:0] - 8'd1;
-                        3: syn = 8'd8;
+                if (i7 < hdr7) begin
+                    total7 = hdr7 + 7'd8 + ((pg == 6'h3F) ? (is_cd ? 7'd88 : 7'd72) : (pg == 6'h01 || pg == 6'h08) ? 7'd12 :
+                                            (pg == 6'h03 || pg == 6'h04) ? 7'd24 : (pg == 6'h0E) ? 7'd16 : 7'd0);
+                    if (!ms10) case (i7[2:0])
+                        3'd0: syn = {1'b0, total7} - 8'd1;
+                        3'd3: syn = 8'd8;
                         default: ;
                     endcase
-                    else case (i)
-                        0: syn = 8'd0; 1: syn = total[7:0] - 8'd2;
-                        7: syn = 8'd8;
+                    else case (i7[2:0])
+                        3'd0: syn = 8'd0; 3'd1: syn = {1'b0, total7} - 8'd2;
+                        3'd7: syn = 8'd8;
                         default: ;
                     endcase
-                end else if (i < hdr + 8) begin
-                    k = i - hdr;
-                    case (k)
-                        1: syn = nblk[23:16]; 2: syn = nblk[15:8]; 3: syn = nblk[7:0];
-                        6: syn = is_cd ? 8'h08 : 8'h02;
+                end else if (i7 < hdr7 + 7'd8) begin
+                    logic [6:0] k7;
+                    k7 = i7 - hdr7;
+                    case (k7[2:0])
+                        3'd1: syn = nblk[23:16]; 3'd2: syn = nblk[15:8]; 3'd3: syn = nblk[7:0];
+                        3'd6: syn = is_cd ? 8'h08 : 8'h02;
                         default: ;
                     endcase
                 end else begin
-                    logic [15:0] pi;                            // byte within the page list
-                    logic [7:0]  pcode;
-                    logic [15:0] po;
-                    pi = i - hdr - 16'd8;
-                    // which page, and the offset into it
+                    pi7 = i7 - hdr7 - 7'd8;
                     if (pg == 6'h3F) begin
-                        if (pi < 12)      begin pcode = 8'h01; po = pi; end
-                        else if (pi < 36) begin pcode = 8'h03; po = pi - 12; end
-                        else if (pi < 60) begin pcode = 8'h04; po = pi - 36; end
-                        else if (pi < 72) begin pcode = 8'h08; po = pi - 60; end
-                        else              begin pcode = 8'h0E; po = pi - 72; end
-                    end else begin pcode = {2'b00, pg}; po = pi; end
+                        if (pi7 < 7'd12)      begin pcode = 8'h01; po7 = pi7; end
+                        else if (pi7 < 7'd36) begin pcode = 8'h03; po7 = pi7 - 7'd12; end
+                        else if (pi7 < 7'd60) begin pcode = 8'h04; po7 = pi7 - 7'd36; end
+                        else if (pi7 < 7'd72) begin pcode = 8'h08; po7 = pi7 - 7'd60; end
+                        else                  begin pcode = 8'h0E; po7 = pi7 - 7'd72; end
+                    end else begin pcode = {2'b00, pg}; po7 = pi7; end
                     case (pcode)
-                        8'h01: case (po) 0: syn = 8'h01; 1: syn = 8'd10; default: ; endcase
-                        8'h03: case (po)                          // format: 64 sectors/track, 512 bytes
-                            0: syn = 8'h03; 1: syn = 8'd22; 11: syn = 8'd64; 12: syn = 8'h02; default: ;
+                        8'h01: case (po7) 7'd0: syn = 8'h01; 7'd1: syn = 8'd10; default: ; endcase
+                        8'h03: case (po7)                         // format: 64 sectors/track, 512 bytes
+                            7'd0: syn = 8'h03; 7'd1: syn = 8'd22; 7'd11: syn = 8'd64; 7'd12: syn = 8'h02; default: ;
                         endcase
-                        8'h04: case (po)                          // geometry: 16 heads, cylinders = blocks / 1024
-                            0: syn = 8'h04; 1: syn = 8'd22;
-                            2: syn = {2'b00, nblk[31:26]}; 3: syn = nblk[25:18]; 4: syn = nblk[17:10];
-                            5: syn = 8'd16; 20: syn = 8'h1C; 21: syn = 8'h20;    // 7200 rpm
+                        8'h04: case (po7)                         // geometry: 16 heads, cylinders = blocks / 1024
+                            7'd0: syn = 8'h04; 7'd1: syn = 8'd22;
+                            7'd2: syn = {2'b00, nblk[31:26]}; 7'd3: syn = nblk[25:18]; 7'd4: syn = nblk[17:10];
+                            7'd5: syn = 8'd16; 7'd20: syn = 8'h1C; 7'd21: syn = 8'h20;   // 7200 rpm
                             default: ;
                         endcase
-                        8'h08: case (po) 0: syn = 8'h08; 1: syn = 8'd10; default: ; endcase
-                        8'h0E: case (po)                          // CD audio control: IMMED, ports 0/1 = left/right
-                            0: syn = 8'h0E; 1: syn = 8'd14; 2: syn = 8'h04;
-                            8: syn = 8'h01; 9: syn = vol0; 10: syn = 8'h02; 11: syn = vol1;
+                        8'h08: case (po7) 7'd0: syn = 8'h08; 7'd1: syn = 8'd10; default: ; endcase
+                        8'h0E: case (po7)                         // CD audio control: IMMED, ports 0/1 = left/right
+                            7'd0: syn = 8'h0E; 7'd1: syn = 8'd14; 7'd2: syn = 8'h04;
+                            7'd8: syn = 8'h01; 7'd9: syn = vol0; 7'd10: syn = 8'h02; 7'd11: syn = vol1;
                             default: ;
                         endcase
                         default: ;
@@ -527,6 +529,18 @@ module IBMRS6K7248_scsitgt #(
                 end
             end
             default: ;
+        endcase
+    end
+
+    logic [7:0] toc_byte;
+    always_comb begin
+        case (d_idx[2:0] ^ 3'd4)
+            3'd1: toc_byte = toc_q[63:56];
+            3'd2: toc_byte = toc_q[55:48];
+            3'd5: toc_byte = cdb[1][1] ? toc_q[47:40] : toc_q[23:16];
+            3'd6: toc_byte = cdb[1][1] ? toc_q[39:32] : toc_q[15:8];
+            3'd7: toc_byte = cdb[1][1] ? toc_q[31:24] : toc_q[7:0];
+            default: toc_byte = 8'd0;
         endcase
     end
 
@@ -577,10 +591,12 @@ module IBMRS6K7248_scsitgt #(
         if (rst || brst) begin
             st <= T_FREE; bsy <= 1'b0; req <= 1'b0; e_rd <= 3'd0; e_wr <= 3'd0; sd_busy <= 1'b0; aud_busy <= 1'b0;
             for (int d = 0; d < 3; d++) begin skey[d] <= 4'd0; sasc[d] <= 8'd0; end
-            pending <= 1'b0; cd_ua <= 1'b0;
+            pending <= 1'b0; cd_ua <= 1'b0; exec_p1 <= 1'b0; use_toc_q <= 1'b0; ex_toc_bad <= 1'b0;
+            syn_q <= 8'd0; msf_q <= 24'd0; ex_end <= 32'd0;
             if (rst) cd_out <= 1'b0;
             if (rst) begin toc_ok <= 1'b0; toc_n <= 8'd0; vol0 <= 8'hFF; vol1 <= 8'hFF; a_stop <= 1'b1; end
         end else begin
+            msf_q <= msf_val;
             // block device handshake: drop rd/wr when ack rises, done when it falls
             if (|(ack_c & (e_rd | e_wr))) begin e_rd <= 3'd0; e_wr <= 3'd0; end
             if (sd_busy && sd_was_ack && !(|ack_c) && !(|e_rd) && !(|e_wr)) begin
@@ -600,8 +616,8 @@ module IBMRS6K7248_scsitgt #(
                     end else sel_fail <= 1'b1;
                 end else if (fr_req && !sd_busy) begin
                     // the CD player's next frame, while the bus is free: 5 blocks of the audio window
-                    sd_lba[2] <= 32'h8000_0000 + {fr_lba[29:0], 2'b00} + fr_lba;
-                    sd_blk_cnt[2] <= 6'd4; e_rd[2] <= 1'b1; sd_busy <= 1'b1; sd_dev <= 2'd2;
+                    sd_lba_r <= 32'h8000_0000 + {fr_lba[29:0], 2'b00} + fr_lba;
+                    sd_cnt_r <= 6'd4; e_rd[2] <= 1'b1; sd_busy <= 1'b1; sd_dev <= 2'd2;
                     aud_busy <= 1'b1; aud_half <= fr_half; fr_go <= 1'b1;
                 end
 
@@ -652,11 +668,7 @@ module IBMRS6K7248_scsitgt #(
 
                 T_EXEC: begin
                     logic [7:0]  op;
-                    logic [31:0] lba, cnt;
-`ifdef VERILATOR
-                    $display("  scsi dev %0d lun %0d cdb %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x", dev, lun,
-                             cdb[0], cdb[1], cdb[2], cdb[3], cdb[4], cdb[5], cdb[6], cdb[7], cdb[8], cdb[9]);
-`endif
+                    logic [31:0] lba, cnt, end_b;
                     op = cdb[0];
                     // block address and count of the READ/WRITE forms
                     if (op[7:5] == 3'd0) begin
@@ -665,146 +677,161 @@ module IBMRS6K7248_scsitgt #(
                         if (cnt == 0 && (op == 8'h08 || op == 8'h0A)) cnt = 32'd256;
                     end else begin
                         lba = {cdb[2], cdb[3], cdb[4], cdb[5]};
-                        cnt = {16'd0, cdb[7], cdb[8]};
+                        cnt = (op == 8'hBE || op == 8'hD4) ? {8'd0, cdb[6], cdb[7], cdb[8]} : {16'd0, cdb[7], cdb[8]};
                     end
-                    d_idx <= 16'd0; ms_i <= 16'd0; ms_bdl <= 8'd0; ms_pg <= 6'h3F;
-                    if (is_cd && cd_ua && op != 8'h12 && op != 8'h03) begin
-                        cd_ua <= 1'b0;
-                        skey[dev] <= 4'h6; sasc[dev] <= 8'h28; go_status(8'h02);   // UNIT ATTENTION, medium may have changed
-                    end else if (is_cd && (!img_present[2] || cd_out) && op != 8'h12 && op != 8'h03 && op != 8'h1B && op != 8'h1E) begin
-                        skey[dev] <= 4'h2; sasc[dev] <= 8'h3A; go_status(8'h02);   // NOT READY, medium not present
-                    end else if (is_cd && !toc_ok && (op == 8'h43 || op == 8'h42 || op == 8'h45 || op == 8'h47 ||
-                                             op == 8'h48 || op == 8'hA5)) begin
-                        st <= T_TOC;                                  // the track table first
-                    end else if (lun != 3'd0 && op != 8'h12 && op != 8'h03) begin
-                        skey[dev] <= 4'h5; sasc[dev] <= 8'h25; go_status(8'h02);
-                    end else if (!is_cd && (op == 8'h43 || op == 8'h42 || op == 8'h45 || op == 8'h47 ||
-                                            op == 8'h48 || op == 8'hA5 || op == 8'h4B || op == 8'h4E)) begin
-                        skey[dev] <= 4'h5; sasc[dev] <= 8'h20; go_status(8'h02);
-                    end else case (op)
-                        8'h43: begin                                  // READ TOC
-                            logic [15:0] alloc, rl;
-                            logic [7:0]  t0, e0, nd;
-                            alloc = {cdb[7], cdb[8]};
-                            t0 = cdb[6];
-                            e0 = (t0 == 8'h00 || t0 <= toc_first) ? 8'd0 : t0 == 8'hAA ? toc_n : t0 - toc_first;
-                            nd = toc_n + 8'd1 - e0;
-                            if (cdb[9][7:6] == 2'd1 || cdb[2][3:0] == 4'd1) begin e0 = 8'd0; nd = 8'd1; end
-                            rl = toc_n == 8'd0 ? 16'd20 : 16'd4 + {5'd0, nd, 3'd0};
-                            if (toc_n != 8'd0 && t0 != 8'hAA && t0 > toc_first + toc_n - 8'd1) begin
-                                skey[dev] <= 4'h5; sasc[dev] <= 8'h24; go_status(8'h02);
-                            end else begin
-                                rt_first <= e0[6:0]; rt_nd <= nd;
+                    end_b = lba + cnt;
+                    if (!exec_p1) begin
+                        logic [7:0] t0, e0, nd;
+                        t0 = cdb[6];
+                        e0 = (t0 == 8'h00 || t0 <= toc_first) ? 8'd0 : t0 == 8'hAA ? toc_n : t0 - toc_first;
+                        nd = toc_n + 8'd1 - e0;
+                        if (cdb[9][7:6] == 2'd1 || cdb[2][3:0] == 4'd1) begin e0 = 8'd0; nd = 8'd1; end
+                        exec_p1    <= 1'b1;
+                        x_lba      <= is_cd ? {lba[29:0], 2'b00} : lba;
+                        x_blocks   <= is_cd ? {cnt[29:0], 2'b00} : cnt;
+                        ex_end     <= is_cd ? {end_b[29:0], 2'b00} : end_b;
+                        rt_first   <= e0[6:0];
+                        rt_nd      <= nd;
+                        ex_toc_bad <= (toc_n != 8'd0) && (t0 != 8'hAA) && (t0 > toc_first + toc_n - 8'd1);
+                    end else begin
+                        exec_p1 <= 1'b0;
+`ifdef VERILATOR
+                        $display("  scsi dev %0d lun %0d cdb %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x", dev, lun,
+                                 cdb[0], cdb[1], cdb[2], cdb[3], cdb[4], cdb[5], cdb[6], cdb[7], cdb[8], cdb[9]);
+`endif
+                        d_idx <= 16'd0; ms_i <= 16'd0; ms_bdl <= 8'd0; ms_pg <= 6'h3F;
+                        if (is_cd && cd_ua && op != 8'h12 && op != 8'h03) begin
+                            cd_ua <= 1'b0;
+                            skey[dev] <= 4'h6; sasc[dev] <= 8'h28; go_status(8'h02);   // UNIT ATTENTION, medium may have changed
+                        end else if (is_cd && (!img_present[2] || cd_out) && op != 8'h12 && op != 8'h03 && op != 8'h1B && op != 8'h1E) begin
+                            skey[dev] <= 4'h2; sasc[dev] <= 8'h3A; go_status(8'h02);   // NOT READY, medium not present
+                        end else if (is_cd && !toc_ok && (op == 8'h43 || op == 8'h42 || op == 8'h45 || op == 8'h47 ||
+                                                 op == 8'h48 || op == 8'hA5)) begin
+                            st <= T_TOC;                                  // the track table first
+                        end else if (lun != 3'd0 && op != 8'h12 && op != 8'h03) begin
+                            skey[dev] <= 4'h5; sasc[dev] <= 8'h25; go_status(8'h02);
+                        end else if (!is_cd && (op == 8'h43 || op == 8'h42 || op == 8'h45 || op == 8'h47 ||
+                                                op == 8'h48 || op == 8'hA5 || op == 8'h4B || op == 8'h4E)) begin
+                            skey[dev] <= 4'h5; sasc[dev] <= 8'h20; go_status(8'h02);
+                        end else case (op)
+                            8'h43: begin                                  // READ TOC
+                                logic [15:0] alloc, rl;
+                                alloc = {cdb[7], cdb[8]};
+                                rl = toc_n == 8'd0 ? 16'd20 : 16'd4 + {5'd0, rt_nd, 3'd0};
+                                if (ex_toc_bad) begin
+                                    skey[dev] <= 4'h5; sasc[dev] <= 8'h24; go_status(8'h02);
+                                end else begin
+                                    d_left <= (alloc < rl) ? alloc : rl; din_synth <= 1'b1;
+                                    skey[dev] <= 4'd0; sasc[dev] <= 8'd0;
+                                    if (((alloc < rl) ? alloc : rl) == 16'd0) go_status(8'h00);
+                                    else begin st <= T_DIN; req <= 1'b0; phase <= P_DIN; pending <= 1'b1; end
+                                end
+                            end
+                            8'h42: begin                                  // READ SUB-CHANNEL
+                                logic [15:0] alloc, rl;
+                                alloc = {cdb[7], cdb[8]};
+                                rl = !cdb[2][6] ? 16'd4 : cdb[3] == 8'd1 ? 16'd16 : 16'd24;
+                                rs_status <= a_status; rs_ctl <= q_ctl; rs_track <= q_track;
+                                rs_abs <= cdb[1][1] ? q_abs_msf : q_abs_lba;
+                                rs_rel <= cdb[1][1] ? q_rel_msf : q_rel_lba;
+                                a_stread <= 1'b1;
                                 d_left <= (alloc < rl) ? alloc : rl; din_synth <= 1'b1;
                                 skey[dev] <= 4'd0; sasc[dev] <= 8'd0;
                                 if (((alloc < rl) ? alloc : rl) == 16'd0) go_status(8'h00);
                                 else begin st <= T_DIN; req <= 1'b0; phase <= P_DIN; pending <= 1'b1; end
                             end
-                        end
-                        8'h42: begin                                  // READ SUB-CHANNEL
-                            logic [15:0] alloc, rl;
-                            alloc = {cdb[7], cdb[8]};
-                            rl = !cdb[2][6] ? 16'd4 : cdb[3] == 8'd1 ? 16'd16 : 16'd24;
-                            rs_status <= a_status; rs_ctl <= q_ctl; rs_track <= q_track;
-                            rs_abs <= cdb[1][1] ? q_abs_msf : q_abs_lba;
-                            rs_rel <= cdb[1][1] ? q_rel_msf : q_rel_lba;
-                            a_stread <= 1'b1;
-                            d_left <= (alloc < rl) ? alloc : rl; din_synth <= 1'b1;
-                            skey[dev] <= 4'd0; sasc[dev] <= 8'd0;
-                            if (((alloc < rl) ? alloc : rl) == 16'd0) go_status(8'h00);
-                            else begin st <= T_DIN; req <= 1'b0; phase <= P_DIN; pending <= 1'b1; end
-                        end
-                        8'h45, 8'hA5, 8'h47: begin                    // PLAY AUDIO (10), (12), MSF
-                            logic [23:0] p0, p1;
-                            if (op == 8'h47) begin
-                                p0 = (cdb[3] == 8'hFF && cdb[4] == 8'hFF && cdb[5] == 8'hFF) ? q_abs_lba
-                                     : msf_lba(cdb[3], cdb[4], cdb[5]);
-                                p1 = msf_lba(cdb[6], cdb[7], cdb[8]);
-                            end else begin
-                                p0 = {cdb[3], cdb[4], cdb[5]};
-                                p1 = p0 + ((op == 8'h45) ? {8'd0, cdb[7], cdb[8]} : {cdb[7], cdb[8], cdb[9]});
-                            end
-                            a_start <= p0; a_end <= p1; a_play <= 1'b1;
-                            skey[dev] <= 4'd0; sasc[dev] <= 8'd0; go_status(8'h00);
-                        end
-                        8'h48: begin                                  // PLAY AUDIO TRACK/INDEX
-                            if (toc_n == 8'd0 || cdb[4] < toc_first || cdb[4] > toc_first + toc_n - 8'd1) begin
-                                skey[dev] <= 4'h5; sasc[dev] <= 8'h24; go_status(8'h02);
-                            end else begin
-                                // the start of the first track, the start of the one after the last
-                                toc_a_r <= 7'(cdb[4] - toc_first); trk_s <= 3'd0; st <= T_TRK;
-                            end
-                        end
-                        8'h4B: begin                                  // PAUSE/RESUME
-                            if (cdb[8][0]) a_resume <= 1'b1; else a_pause <= 1'b1;
-                            skey[dev] <= 4'd0; sasc[dev] <= 8'd0; go_status(8'h00);
-                        end
-                        8'h4E: begin a_stop <= 1'b1; skey[dev] <= 4'd0; sasc[dev] <= 8'd0; go_status(8'h00); end
-                        8'h00, 8'h01, 8'h04, 8'h0B, 8'h16, 8'h17, 8'h1B, 8'h1D, 8'h1E, 8'h2B, 8'h2F, 8'h35: begin
-                            // START STOP UNIT with LoEj: the CD's tray opens (Start 0) or closes on the same disc (Start 1),
-                            // as a drive's: open, it answers NOT READY, medium not present, until a load or a new disc
-                            // (Solaris's vold ejects and then waits for the medium to come and go)
-                            if (is_cd && op == 8'h1B && cdb[4][1]) cd_out <= !cdb[4][0];
-                            skey[dev] <= 4'd0; sasc[dev] <= 8'd0; go_status(8'h00);
-                        end
-                        8'h12, 8'h03, 8'h25, 8'h1A, 8'h5A: begin
-                            logic [15:0] alloc, rl;
-                            rl = resp_len(op, cdb[2][5:0]);
-                            alloc = (op == 8'h25) ? 16'd8 : (op == 8'h43 || op == 8'h5A) ? {cdb[7], cdb[8]} : {8'd0, cdb[4]};
-                            if (op == 8'h1A || op == 8'h5A) begin
-                                // supported pages only
-                                if (!page_ok(cdb[2][5:0])) begin
-                                    skey[dev] <= 4'h5; sasc[dev] <= 8'h24; go_status(8'h02);
+                            8'h45, 8'hA5, 8'h47: begin                    // PLAY AUDIO (10), (12), MSF
+                                if (op == 8'h47) begin
+                                    a_start <= (cdb[3] == 8'hFF && cdb[4] == 8'hFF && cdb[5] == 8'hFF) ? q_abs_lba : msf_q;
+                                    trk_s   <= 3'd5;
+                                    st      <= T_TRK;
+                                end else begin
+                                    logic [23:0] p0;
+                                    p0 = {cdb[3], cdb[4], cdb[5]};
+                                    a_start <= p0;
+                                    a_end   <= p0 + ((op == 8'h45) ? {8'd0, cdb[7], cdb[8]} : {cdb[7], cdb[8], cdb[9]});
+                                    a_play  <= 1'b1;
+                                    skey[dev] <= 4'd0; sasc[dev] <= 8'd0; go_status(8'h00);
                                 end
                             end
-                            if (!((op == 8'h1A || op == 8'h5A) && !page_ok(cdb[2][5:0]))) begin
-                                d_left <= (alloc < rl) ? alloc : rl;
-                                din_synth <= 1'b1;
-                                if (op != 8'h03) begin skey[dev] <= 4'd0; sasc[dev] <= 8'd0; end
-                                if ((alloc < rl ? alloc : rl) == 16'd0) go_status(8'h00);
-                                else begin st <= T_DIN; req <= 1'b0; phase <= P_DIN; pending <= 1'b1; end
+                            8'h48: begin                                  // PLAY AUDIO TRACK/INDEX
+                                if (toc_n == 8'd0 || cdb[4] < toc_first || cdb[4] > toc_first + toc_n - 8'd1) begin
+                                    skey[dev] <= 4'h5; sasc[dev] <= 8'h24; go_status(8'h02);
+                                end else begin
+                                    // the start of the first track, the start of the one after the last
+                                    toc_a_r <= 7'(cdb[4] - toc_first); trk_s <= 3'd0; st <= T_TRK;
+                                end
                             end
-                        end
-                        8'h08, 8'h28, 8'hBE, 8'hD4: begin                     // READ; READ CD (user data only)
-                            // (READ CD, MMC: the length in bytes 6-8, byte 9 what of each sector: 10 the user
-                            // data, our 2048-byte blocks; OS/2's BVM reads the disc with it; the raw forms
-                            // (sync, headers, EDC: F8) are not kept: ILLEGAL REQUEST, invalid field.
-                            // D4 is the same command under SFF-8020's draft number, which the 850's firmware
-                            // sends (its template D4 08 .. 10: a CD-ROM of the time took it; 2026-11-01)
-                            if (op == 8'hBE || op == 8'hD4) cnt = {8'd0, cdb[6], cdb[7], cdb[8]};
-                            if (is_cd) a_stop <= 1'b1;                        // a data read ends a play
-                            if ((op == 8'hBE || op == 8'hD4) && cdb[9][7:3] != 5'b00010 && cdb[9][7:3] != 5'b00000) begin
-                                skey[dev] <= 4'h5; sasc[dev] <= 8'h24; go_status(8'h02);
-                            end else if ((op == 8'hBE || op == 8'hD4) && cdb[9][7:3] == 5'b00000) go_status(8'h00);
-                            else if (((lba + cnt) << bshift) > blocks) begin
-                                skey[dev] <= 4'h5; sasc[dev] <= 8'h21; go_status(8'h02);
-                            end else if (cnt == 0) go_status(8'h00);
-                            else begin
-                                x_lba <= lba << bshift; x_blocks <= cnt << bshift; din_synth <= 1'b0;
-                                st <= T_FETCH; phase <= P_DIN; req <= 1'b0;
+                            8'h4B: begin                                  // PAUSE/RESUME
+                                if (cdb[8][0]) a_resume <= 1'b1; else a_pause <= 1'b1;
+                                skey[dev] <= 4'd0; sasc[dev] <= 8'd0; go_status(8'h00);
                             end
-                        end
-                        8'h0A, 8'h2A, 8'h2E, 8'h15, 8'h55: begin             // WRITE, MODE SELECT
-                            if (op == 8'h15 || op == 8'h55) begin
-                                // the parameter list is taken and ignored
-                                d_left <= (op == 8'h15) ? {8'd0, cdb[4]} : {cdb[7], cdb[8]};
-                                x_blocks <= 32'd0;
-                                if (((op == 8'h15) ? cdb[4] : cdb[8]) == 8'd0 && (op == 8'h15 || cdb[7] == 8'd0)) go_status(8'h00);
-                                else begin st <= T_DOUT; phase <= P_DOUT; req <= 1'b1; chunk <= 15'd0; end
-                            end else if (is_cd) begin
-                                skey[dev] <= 4'h7; sasc[dev] <= 8'h27; go_status(8'h02);   // write protected
-                            end else if ((lba + cnt) > blocks) begin
-                                skey[dev] <= 4'h5; sasc[dev] <= 8'h21; go_status(8'h02);
-                            end else if (cnt == 0) go_status(8'h00);
-                            else begin
-                                x_lba <= lba; x_blocks <= cnt; d_left <= 16'd0;
-                                chunk <= (cnt >= 32) ? 15'd16384 : {cnt[5:0], 9'd0};
-                                b_addr <= 14'd0;
-                                st <= T_DOUT; phase <= P_DOUT; req <= 1'b1;
+                            8'h4E: begin a_stop <= 1'b1; skey[dev] <= 4'd0; sasc[dev] <= 8'd0; go_status(8'h00); end
+                            8'h00, 8'h01, 8'h04, 8'h0B, 8'h16, 8'h17, 8'h1B, 8'h1D, 8'h1E, 8'h2B, 8'h2F, 8'h35: begin
+                                // START STOP UNIT with LoEj: the CD's tray opens (Start 0) or closes on the same disc (Start 1),
+                                // as a drive's: open, it answers NOT READY, medium not present, until a load or a new disc
+                                // (Solaris's vold ejects and then waits for the medium to come and go)
+                                if (is_cd && op == 8'h1B && cdb[4][1]) cd_out <= !cdb[4][0];
+                                skey[dev] <= 4'd0; sasc[dev] <= 8'd0; go_status(8'h00);
                             end
-                        end
-                        default: begin skey[dev] <= 4'h5; sasc[dev] <= 8'h20; go_status(8'h02); end
-                    endcase
+                            8'h12, 8'h03, 8'h25, 8'h1A, 8'h5A: begin
+                                logic [15:0] alloc, rl;
+                                rl = resp_len(op, cdb[2][5:0]);
+                                alloc = (op == 8'h25) ? 16'd8 : (op == 8'h43 || op == 8'h5A) ? {cdb[7], cdb[8]} : {8'd0, cdb[4]};
+                                if (op == 8'h1A || op == 8'h5A) begin
+                                    // supported pages only
+                                    if (!page_ok(cdb[2][5:0])) begin
+                                        skey[dev] <= 4'h5; sasc[dev] <= 8'h24; go_status(8'h02);
+                                    end
+                                end
+                                if (!((op == 8'h1A || op == 8'h5A) && !page_ok(cdb[2][5:0]))) begin
+                                    d_left <= (alloc < rl) ? alloc : rl;
+                                    din_synth <= 1'b1;
+                                    if (op != 8'h03) begin skey[dev] <= 4'd0; sasc[dev] <= 8'd0; end
+                                    if ((alloc < rl ? alloc : rl) == 16'd0) go_status(8'h00);
+                                    else begin st <= T_DIN; req <= 1'b0; phase <= P_DIN; pending <= 1'b1; end
+                                end
+                            end
+                            8'h08, 8'h28, 8'hBE, 8'hD4: begin                     // READ; READ CD (user data only)
+                                // (READ CD, MMC: the length in bytes 6-8, byte 9 what of each sector: 10 the user
+                                // data, our 2048-byte blocks; OS/2's BVM reads the disc with it; the raw forms
+                                // (sync, headers, EDC: F8) are not kept: ILLEGAL REQUEST, invalid field.
+                                // D4 is the same command under SFF-8020's draft number, which the 850's firmware
+                                // sends (its template D4 08 .. 10: a CD-ROM of the time took it; 2026-11-01)
+                                if (is_cd) a_stop <= 1'b1;                        // a data read ends a play
+                                if ((op == 8'hBE || op == 8'hD4) && cdb[9][7:3] != 5'b00010 && cdb[9][7:3] != 5'b00000) begin
+                                    skey[dev] <= 4'h5; sasc[dev] <= 8'h24; go_status(8'h02);
+                                end else if ((op == 8'hBE || op == 8'hD4) && cdb[9][7:3] == 5'b00000) go_status(8'h00);
+                                else if (ex_end > blocks) begin
+                                    skey[dev] <= 4'h5; sasc[dev] <= 8'h21; go_status(8'h02);
+                                end else if (x_blocks == 32'd0) go_status(8'h00);
+                                else begin
+                                    din_synth <= 1'b0;
+                                    st <= T_FETCH; phase <= P_DIN; req <= 1'b0;
+                                end
+                            end
+                            8'h0A, 8'h2A, 8'h2E, 8'h15, 8'h55: begin             // WRITE, MODE SELECT
+                                if (op == 8'h15 || op == 8'h55) begin
+                                    // the parameter list is taken and ignored
+                                    d_left <= (op == 8'h15) ? {8'd0, cdb[4]} : {cdb[7], cdb[8]};
+                                    x_blocks <= 32'd0;
+                                    if (((op == 8'h15) ? cdb[4] : cdb[8]) == 8'd0 && (op == 8'h15 || cdb[7] == 8'd0)) go_status(8'h00);
+                                    else begin st <= T_DOUT; phase <= P_DOUT; req <= 1'b1; chunk <= 15'd0; end
+                                end else if (is_cd) begin
+                                    skey[dev] <= 4'h7; sasc[dev] <= 8'h27; go_status(8'h02);   // write protected
+                                end else if (ex_end > blocks) begin
+                                    skey[dev] <= 4'h5; sasc[dev] <= 8'h21; go_status(8'h02);
+                                end else if (x_blocks == 32'd0) go_status(8'h00);
+                                else begin
+                                    d_left <= 16'd0;
+                                    chunk <= (x_blocks >= 32) ? 15'd16384 : {x_blocks[5:0], 9'd0};
+                                    b_addr <= 14'd0;
+                                    st <= T_DOUT; phase <= P_DOUT; req <= 1'b1;
+                                end
+                            end
+                            default: begin skey[dev] <= 4'h5; sasc[dev] <= 8'h20; go_status(8'h02); end
+                        endcase
+                    end
                 end
 
                 // read the next chunk (up to 16 KB) from the image
@@ -813,7 +840,7 @@ module IBMRS6K7248_scsitgt #(
                     else begin
                         logic [31:0] n;
                         n = (x_blocks >= 32) ? 32'd32 : x_blocks;
-                        sd_lba[dev] <= x_lba; sd_blk_cnt[dev] <= 6'(n - 1); e_rd[dev] <= 1'b1; sd_busy <= 1'b1;
+                        sd_lba_r <= x_lba; sd_cnt_r <= 6'(n - 1); e_rd[dev] <= 1'b1; sd_busy <= 1'b1;
                         sd_dev <= dev;
                         x_lba <= x_lba + n; x_blocks <= x_blocks - n;
                         chunk <= {n[5:0], 9'd0};
@@ -831,8 +858,12 @@ module IBMRS6K7248_scsitgt #(
                     end else if (!req && !sd_busy) begin
                         if (din_synth && d_left == 16'd0) go_status(8'h00);
                         else if (!din_synth && chunk == 15'd0) st <= T_FETCH;
-                        else if (pending) pending <= 1'b0;           // b_q / syn valid the cycle after
-                        else begin req <= 1'b1; tdata <= din_synth ? syn : b_q; end
+                        else if (pending) begin
+                            pending   <= 1'b0;           // b_q / syn_q / toc_q valid the cycle after
+                            syn_q     <= syn;
+                            use_toc_q <= (cdb[0] == 8'h43) && (toc_n != 8'd0) && (d_idx >= 16'd4);
+                        end
+                        else begin req <= 1'b1; tdata <= !din_synth ? b_q : use_toc_q ? toc_byte : syn_q; end
                     end
                 end
 
@@ -866,7 +897,7 @@ module IBMRS6K7248_scsitgt #(
                         else if (chunk == 15'd0 && !b_we) begin
                             logic [31:0] n;
                             n = (x_blocks >= 32) ? 32'd32 : x_blocks;
-                            sd_lba[dev] <= x_lba; sd_blk_cnt[dev] <= 6'(n - 1); e_wr[dev] <= 1'b1;
+                            sd_lba_r <= x_lba; sd_cnt_r <= 6'(n - 1); e_wr[dev] <= 1'b1;
                             sd_busy <= 1'b1; sd_dev <= dev;
                             x_lba <= x_lba + n; x_blocks <= x_blocks - n;
                             st <= T_STORE;
@@ -885,7 +916,7 @@ module IBMRS6K7248_scsitgt #(
                 // header bytes 0 (first track) and 1 (n) and n + 1 entries of 8
                 // bytes from byte 8 into toc; then the command runs again
                 T_TOC: if (!sd_busy) begin
-                    sd_lba[2] <= 32'hC000_0000; sd_blk_cnt[2] <= 6'd1; e_rd[2] <= 1'b1;
+                    sd_lba_r <= 32'hC000_0000; sd_cnt_r <= 6'd1; e_rd[2] <= 1'b1;
                     sd_busy <= 1'b1; sd_dev <= 2'd2; st <= T_TOCW;
                 end
                 T_TOCW: if (!sd_busy) begin cp_b <= 11'd0; cp_s <= 2'd0; st <= T_TOCCP; end
@@ -910,17 +941,22 @@ module IBMRS6K7248_scsitgt #(
                 // PLAY AUDIO TRACK/INDEX: from the first track's start to the start
                 // of the track after the last (the lead-out for the last one)
                 T_TRK: begin
-                    trk_s <= trk_s + 3'd1;
-                    if (trk_s == 3'd1) begin
-                        logic [7:0] et;
-                        a_start <= toc_q[23:0];
-                        et = (cdb[7] == 8'd0 || cdb[7] > toc_first + toc_n - 8'd1) ? toc_first + toc_n - 8'd1 :
-                             cdb[7] < cdb[4] ? cdb[4] : cdb[7];
-                        toc_a_r <= 7'(et - toc_first + 8'd1);
-                    end
-                    if (trk_s == 3'd3) begin
-                        a_end <= toc_q[23:0]; a_play <= 1'b1;
+                    if (trk_s == 3'd6) begin
+                        a_end <= msf_q; a_play <= 1'b1;
                         skey[dev] <= 4'd0; sasc[dev] <= 8'd0; go_status(8'h00);
+                    end else begin
+                        trk_s <= trk_s + 3'd1;
+                        if (trk_s == 3'd1) begin
+                            logic [7:0] et;
+                            a_start <= toc_q[23:0];
+                            et = (cdb[7] == 8'd0 || cdb[7] > toc_first + toc_n - 8'd1) ? toc_first + toc_n - 8'd1 :
+                                 cdb[7] < cdb[4] ? cdb[4] : cdb[7];
+                            toc_a_r <= 7'(et - toc_first + 8'd1);
+                        end
+                        if (trk_s == 3'd3) begin
+                            a_end <= toc_q[23:0]; a_play <= 1'b1;
+                            skey[dev] <= 4'd0; sasc[dev] <= 8'd0; go_status(8'h00);
+                        end
                     end
                 end
 
