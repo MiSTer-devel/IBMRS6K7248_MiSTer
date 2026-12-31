@@ -1620,6 +1620,238 @@ static void test_itlb_miss_l1i_hit_and_synonym_parity_matrix(FeHarness& h) {
 	std::printf("  PASS: ITLB-miss-on-L1I-hit & 604e 32 KB synonym-hit matrix (pc[2]=0/1, BE/LE) verified.\n");
 }
 
+// Test 7: OS/2-Style MSR[ILE]=0, MSR[LE]=1 Exception/rfi BTB Fold & CF Mode-Isolation
+static void test_ile0_le1_fold_mode_isolation(FeHarness& h) {
+	std::printf("[TEST 7] MSR[ILE]=0, MSR[LE]=1 Exception/rfi BTB Fold/CF Mode-Isolation & Delayed-IR Stamp...\n");
+	h.phys_mem.clear();
+	h.vmap.clear();
+
+	// 7a. Real-mode (MSR[IR]=0) endian flip: learn both unconditional fold (0xA040) and
+	//     conditional cf (0xA060) under (IR=0, LE=1), then flip MSR[LE] 1->0 (same IR=0!)
+	//     as an ILE=0 exception does and verify ZERO stale LE=1 fold/cf hits at 0xA040/0xA060.
+	// Under LE=1, PC=0xA040 reads PA=0xA044 and PC=0xA044 reads PA=0xA040!
+	h.map_page(0x0000A000u, 0x0000A000u, 0x2, 0);
+	h.write_phys(0x0000A044u, enc_addi(3, 3, 1));          // LE PC=0xA040, BE PC=0xA044
+	h.write_phys(0x0000A040u, enc_b(0x1C, false));         // LE PC=0xA044 (b 0xA060), BE PC=0xA040 (b 0xA05C)
+	h.write_phys(0x0000A064u, enc_addi(4, 4, 1));          // LE PC=0xA060, BE PC=0xA064
+	h.write_phys(0x0000A060u, enc_bc(12, 2, -0x24, false));// LE PC=0xA064 (bc 0xA040), BE PC=0xA060
+	h.write_phys(0x0000A05Cu, enc_addi(8, 8, 0x77));
+
+	h.reset_dut(0x0000A040u, false, true); // wait for BTB+ITT sweep
+	h.top->msr_ir = 0;
+	h.top->msr_le = 1;
+	h.top->redir_valid = 1;
+	h.top->redir_pc    = 0x0000A040u;
+	h.tick();
+	h.top->redir_valid = 0;
+
+	bool learned_le_fold = false;
+	bool learned_le_cf   = false;
+	for (int iter = 0; iter < 160; iter++) {
+		h.clear_bupd();
+		h.top->redir_valid = 0;
+		if (h.top->rf_ex_valid) {
+			uint32_t pc   = h.top->rf_ex_pc;
+			uint32_t insn = h.top->rf_ex_insn;
+			uint32_t pred = h.top->rf_ex_pred_pc;
+			bool     fold = h.top->rf_ex_fold;
+			bool     cf   = h.top->rf_ex_cf;
+
+			if (pc == 0x0000A040u && fold) {
+				assert(pred == 0x0000A060u);
+				learned_le_fold = true;
+			}
+			if (pc == 0x0000A060u && cf && pred == 0x0000A040u) {
+				learned_le_cf = true;
+			}
+
+			bool is_b  = (pc == 0x0000A044u);
+			bool is_bc = (pc == 0x0000A064u) || cf;
+			uint32_t next_pc = (is_b || fold) ? 0x0000A060u :
+			                   is_bc          ? 0x0000A040u : (pc + 4u);
+			bool miss = (pred != next_pc);
+
+			h.top->bupd_valid      = 1;
+			h.top->bupd_final_ok   = 1;
+			h.top->bupd_first_uop  = 1;
+			h.top->bupd_pc         = pc;
+			h.top->bupd_insn       = insn;
+			h.top->bupd_orig_br    = (pc == 0xA044u || pc == 0xA064u) ? 1 : 0;
+			h.top->bupd_br_kind    = (is_b || is_bc) ? 1 : 0;
+			h.top->bupd_bo         = (pc == 0xA044u) ? 20 : 12;
+			h.top->bupd_bi         = 2;
+			h.top->bupd_br_taken   = (is_b || is_bc) ? 1 : 0;
+			h.top->bupd_br_target  = is_b ? 0x0000A060u : 0x0000A040u;
+			h.top->bupd_next_pc    = next_pc;
+			h.top->bupd_pc_miss    = miss ? 1 : 0;
+			h.top->bupd_btb_hit    = h.top->rf_ex_btb_hit;
+			h.top->bupd_btb_way    = h.top->rf_ex_btb_way;
+			h.top->bupd_btb_cnt    = h.top->rf_ex_btb_cnt;
+			h.top->bupd_was_fold   = fold ? 1 : 0;
+			h.top->bupd_was_cf     = cf   ? 1 : 0;
+			h.top->bupd_cf_bo      = h.top->rf_ex_cf_bo;
+			h.top->bupd_cf_bi      = h.top->rf_ex_cf_bi;
+			h.top->bupd_cf_bh      = h.top->rf_ex_cf_bh;
+			h.top->bupd_cfok_class = (!is_b && !(pc == 0xA064u)) ? 1 : 0;
+
+			if (miss) {
+				h.top->redir_valid = 1;
+				h.top->redir_pc    = next_pc;
+			}
+			if (learned_le_fold && learned_le_cf) {
+				h.tick();
+				break;
+			}
+		}
+		h.tick();
+	}
+	assert(learned_le_fold && learned_le_cf);
+	h.clear_bupd();
+
+	// Now take an ILE=0 exception keeping IR=0 while flipping LE 1->0, redirecting to 0xA040
+	h.top->msr_ir      = 0;
+	h.top->msr_le      = 0;
+	h.top->redir_valid = 1;
+	h.top->redir_pc    = 0x0000A040u;
+	h.tick();
+	h.top->redir_valid = 0;
+
+	bool saw_be_a040 = false, saw_be_a044 = false;
+	for (int c = 0; c < 40 && !(saw_be_a040 && saw_be_a044); c++) {
+		if (h.top->rf_ex_valid) {
+			if (h.top->rf_ex_pc == 0x0000A040u) {
+				assert(h.top->rf_ex_fold == 0 && h.top->rf_ex_cf == 0);
+				assert(h.top->rf_ex_insn == enc_b(0x1C, false)); // BE word at PA=0xA040
+				saw_be_a040 = true;
+			} else if (h.top->rf_ex_pc == 0x0000A044u) {
+				assert(h.top->rf_ex_fold == 0 && h.top->rf_ex_cf == 0);
+				assert(h.top->rf_ex_insn == enc_addi(3, 3, 1)); // BE word at PA=0xA044 (NOT skipped!)
+				saw_be_a044 = true;
+			}
+		}
+		h.tick();
+	}
+	assert(saw_be_a040 && saw_be_a044);
+
+	// Also flip to (IR=0, LE=0) at 0xA060: must NOT hit the LE=1 conditional fold
+	h.top->redir_valid = 1;
+	h.top->redir_pc    = 0x0000A060u;
+	h.tick();
+	h.top->redir_valid = 0;
+	bool saw_be_a060 = false;
+	for (int c = 0; c < 30; c++) {
+		if (h.top->rf_ex_valid && h.top->rf_ex_pc == 0x0000A060u) {
+			assert(h.top->rf_ex_fold == 0 && h.top->rf_ex_cf == 0);
+			assert(h.top->rf_ex_insn == enc_bc(12, 2, -0x24, false));
+			saw_be_a060 = true;
+			break;
+		}
+		h.tick();
+	}
+	assert(saw_be_a060);
+
+	// 7b. Back-to-back branch commit (IR=1, LE=0) followed IMMEDIATELY on the next cycle
+	//     (while upd_q is building btb_new_meta!) by an exception flipping IR 1->0 (LE stays 0).
+	//     Verify btb_new_meta.fold_ir is stamped from upd_q.ir (1), NOT post-trap msr_ir (0)!
+	h.map_page(0x0000B000u, 0x0000B000u, 0x2, 0);
+	h.write_phys(0x0000B000u, enc_addi(5, 5, 1));
+	h.write_phys(0x0000B004u, enc_b(0x1C, false)); // b 0xB020
+	h.write_phys(0x0000B020u, enc_addi(6, 6, 2));
+
+	h.top->msr_ir = 1;
+	h.top->msr_le = 0;
+	// Cycle T0: retire host instruction at 0xB000 under (IR=1, LE=0)
+	h.top->bupd_valid      = 1;
+	h.top->bupd_final_ok   = 1;
+	h.top->bupd_first_uop  = 1;
+	h.top->bupd_pc         = 0x0000B000u;
+	h.top->bupd_insn       = enc_addi(5, 5, 1);
+	h.top->bupd_next_pc    = 0x0000B004u;
+	h.top->bupd_cfok_class = 1;
+	h.tick();
+
+	// Cycle T1: retire unconditional b at 0xB004 under (IR=1, LE=0)
+	h.clear_bupd();
+	h.top->bupd_valid     = 1;
+	h.top->bupd_final_ok  = 1;
+	h.top->bupd_first_uop = 1;
+	h.top->bupd_pc        = 0x0000B004u;
+	h.top->bupd_insn      = enc_b(0x1C, false);
+	h.top->bupd_orig_br   = 1;
+	h.top->bupd_br_kind   = 1;
+	h.top->bupd_bo        = 20;
+	h.top->bupd_br_taken  = 1;
+	h.top->bupd_br_target = 0x0000B020u;
+	h.top->bupd_next_pc   = 0x0000B020u;
+	h.tick();
+
+	// Cycle T2: exception flips msr_ir 1->0 while 0xB004 is in upd_q!
+	h.clear_bupd();
+	h.top->msr_ir          = 0;
+	h.top->bupd_valid      = 1;
+	h.top->bupd_fault_kill = 1;
+	h.top->redir_valid     = 1;
+	h.top->redir_pc        = 0x0000B000u;
+	h.tick();
+	h.clear_bupd();
+	h.top->redir_valid = 0;
+
+	// Under real mode (IR=0, LE=0), 0xB000 MUST NOT fold (its fold_ir must be 1, not poisoned 0!)
+	bool ir0_no_fold = false;
+	for (int c = 0; c < 30; c++) {
+		if (h.top->rf_ex_valid && h.top->rf_ex_pc == 0x0000B000u) {
+			if (h.top->rf_ex_fold != 0) {
+				std::fprintf(stderr, "FAIL: IR=1 fold entry was poisoned with post-exception fold_ir=0!\n");
+				std::exit(1);
+			}
+			ir0_no_fold = true;
+			break;
+		}
+		h.tick();
+	}
+	assert(ir0_no_fold);
+
+	// Returning via rfi to (IR=1, LE=0) at 0xB000 MUST see the valid IR=1 fold!
+	h.top->msr_ir      = 1;
+	h.top->redir_valid = 1;
+	h.top->redir_pc    = 0x0000B000u;
+	h.tick();
+	h.top->redir_valid = 0;
+	bool ir1_folded_ok = false;
+	for (int c = 0; c < 30; c++) {
+		if (h.top->rf_ex_valid && h.top->rf_ex_pc == 0x0000B000u) {
+			assert(h.top->rf_ex_fold == 1 && h.top->rf_ex_pred_pc == 0x0000B020u);
+			ir1_folded_ok = true;
+			break;
+		}
+		h.tick();
+	}
+	assert(ir1_folded_ok);
+
+	// 7c. 18 consecutive MSR[LE] flips wrap 4-bit fold_epoch -> triggers BTB sweep so pre-wrap fold never resurrects
+	for (int k = 0; k < 18; k++) {
+		h.top->msr_le = (k & 1) ? 0 : 1;
+		h.tick();
+	}
+	h.top->msr_le = 0;
+	for (int c = 0; c < 1040; c++) h.tick(); // allow 1024-cycle BTB wrap sweep to finish
+	h.top->redir_valid = 1;
+	h.top->redir_pc    = 0x0000B000u;
+	h.tick();
+	h.top->redir_valid = 0;
+	bool post_wrap_clean = false;
+	for (int c = 0; c < 30; c++) {
+		if (h.top->rf_ex_valid && h.top->rf_ex_pc == 0x0000B000u) {
+			assert(h.top->rf_ex_fold == 0);
+			post_wrap_clean = true;
+			break;
+		}
+		h.tick();
+	}
+	assert(post_wrap_clean);
+	std::printf("  PASS: ILE=0/LE=1 fold/cf isolation, delayed-IR stamp immunity & 16-flip epoch wrap verified.\n");
+}
+
 int main(int argc, char** argv) {
 	Verilated::commandArgs(argc, argv);
 	FeHarness h;
@@ -1630,6 +1862,7 @@ int main(int argc, char** argv) {
 	test_le_branch_fold_itt_and_iabr(h);
 	test_directed_audit_regressions(h);
 	test_itlb_miss_l1i_hit_and_synonym_parity_matrix(h);
+	test_ile0_le1_fold_mode_isolation(h);
 
 	std::printf("\nALL PPC604 FRONT-END TESTS PASSED CLEANLY (%llu cycles).\n",
 	            (unsigned long long)h.cyc);
