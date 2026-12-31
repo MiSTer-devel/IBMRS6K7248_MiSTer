@@ -28,8 +28,8 @@
 //  Device 0's ports while active (the Sound Blaster's at base 2 are
 //  IBMRS6K7248_sb's):
 //    base 0       WSS index: bit 7 INIT (reads clear: ready), 6 MCE, 4:0 the register
-//    base 0 + 1   WSS indexed data: the CS4231's 32 registers (QEMU's cs4231a.c
-//                 for their reset values): I8 the rate and format, I9 PEN and
+//    base 0 + 1   WSS indexed data: the CS4231's 32 registers (Crystal
+//                 CS4231A/CS4232 datasheet reset values): I8 the rate and format, I9 PEN and
 //                 PPIO, I10 IEN, I12 MODE2 and the ID (8A), I14/I15 the
 //                 playback count, I24 the PI flag, I25 the version (A2, a
 //                 CS4232); I6/I7 the DACs' mute and attenuation
@@ -144,14 +144,15 @@ assign wss_base = base0[15:2];
 
 // ---- device 0's WSS codec ---------------------------------------------------------------------
 logic [7:0] idx;                          // R0: MCE, TRD, the register
-logic [7:0] dr [32];                      // I0-I31
+logic [7:0] dr6, dr7, dr8, dr9, dr14, dr15, dr24, dr28, dr30, dr31;
+logic       dr10_1, dr12_6;
 logic       int_st;                       // R2 bit 0
-wire        mode2 = dr[12][6];
+wire        mode2 = dr12_6;
 wire  [4:0] ia    = mode2 ? idx[4:0] : {1'b0, idx[3:0]};
 
 // the registers as written, for reads (block RAM: the logic's own copies are the ones it uses), and
 // which have been written since a reset (else a read gives the reset value)
-logic [7:0]  dr_rb [32];
+(* ramstyle = "M10K, no_rw_check" *) logic [7:0] dr_rb [32];
 logic [7:0]  dr_q;                        // the one at ia (ia set by an earlier access)
 logic [31:0] dr_wr;
 function automatic logic [7:0] dr_rst(input logic [4:0] n);
@@ -175,15 +176,15 @@ end
 function automatic logic [7:0] dreg(input logic [4:0] n);
 	case (n)
 		5'd11:   dreg = 8'h00;                                   // no errors, no autocalibration running
-		5'd12:   dreg = {1'b1, dr[12][6], 2'b00, 4'hA};          // MODE2, the codec's ID
-		5'd24:   dreg = dr[24];                                  // (the engines set its bits)
+		5'd12:   dreg = {1'b1, dr12_6, 2'b00, 4'hA};             // MODE2, the codec's ID
+		5'd24:   dreg = dr24;                                    // (the engines set its bits)
 		5'd25:   dreg = 8'hA2;                                   // the version: a CS4232
-		default: dreg = dr_wr[n] ? dr_q : dr_rst(n);              // (n is ia)
+		default: dreg = dr_wr[n] ? dr_q : dr_rst(n);             // (n is ia)
 	endcase
 endfunction
 
-// the playback and capture engines' (below): a frame taken (the count steps), the counts' ends
-logic       pl_frame, pl_end, cp_end;
+// the playback and capture engines' (below): the counts' ends
+logic       pl_end, cp_end;
 
 always_ff @(posedge clk) begin
 	if (sel) begin
@@ -191,14 +192,29 @@ always_ff @(posedge clk) begin
 			case (off[1:0])
 				2'd0: idx <= {1'b0, wdata[6:0]};
 				2'd1: begin
-					if (ia == 5'd12)      dr[12][6] <= wdata[6];
+					if (ia == 5'd12) dr12_6 <= wdata[6];
 					else if (ia == 5'd24) begin
-						dr[24] <= wdata;
-						if (dr[24][4] && !wdata[4]) int_st <= 1'b0;     // PI cleared
+						dr24 <= wdata;
+						if (dr24[4] && !wdata[4]) int_st <= 1'b0;     // PI cleared
 					end
-					else if (ia != 5'd11 && ia != 5'd25) begin dr[ia] <= wdata; dr_wr[ia] <= 1'b1; end
+					else if (ia != 5'd11 && ia != 5'd25) begin
+						dr_wr[ia] <= 1'b1;
+						case (ia)
+							5'd6:  dr6    <= wdata;
+							5'd7:  dr7    <= wdata;
+							5'd8:  dr8    <= wdata;
+							5'd9:  dr9    <= wdata;
+							5'd10: dr10_1 <= wdata[1];
+							5'd14: dr14   <= wdata;
+							5'd15: dr15   <= wdata;
+							5'd28: dr28   <= wdata;
+							5'd30: dr30   <= wdata;
+							5'd31: dr31   <= wdata;
+							default: ;
+						endcase
+					end
 				end
-				2'd2: begin int_st <= 1'b0; dr[24][6:4] <= 3'b000; end  // the status: INT, PI/CI/TI clear
+				2'd2: begin int_st <= 1'b0; dr24[6:4] <= 3'b000; end  // the status: INT, PI/CI/TI clear
 				default: ;
 			endcase
 		end
@@ -209,22 +225,22 @@ always_ff @(posedge clk) begin
 			default: rdata <= 8'h00;
 		endcase
 	end
-	if (pl_end) begin int_st <= 1'b1; dr[24][4] <= 1'b1; end      // PI
-	if (cp_end) begin int_st <= 1'b1; dr[24][5] <= 1'b1; end      // CI
+	if (pl_end) begin int_st <= 1'b1; dr24[4] <= 1'b1; end      // PI
+	if (cp_end) begin int_st <= 1'b1; dr24[5] <= 1'b1; end      // CI
 	if (reset) begin
 		idx <= 8'h40; int_st <= 1'b0; dr_wr <= 32'd0;
-		for (int i = 0; i < 32; i++) dr[i] <= 8'h00;
-		dr[2] <= 8'h88; dr[3] <= 8'h88; dr[4] <= 8'h88; dr[5] <= 8'h88;
-		dr[6] <= 8'h80; dr[7] <= 8'h80;                         // the DACs muted
-		dr[9] <= 8'h08; dr[12] <= 8'h8A; dr[18] <= 8'h88; dr[19] <= 8'h88; dr[26] <= 8'hA0;
+		dr6 <= 8'h80; dr7 <= 8'h80;                             // the DACs muted
+		dr8 <= 8'h00; dr9 <= 8'h08; dr10_1 <= 1'b0; dr12_6 <= 1'b0;
+		dr14 <= 8'h00; dr15 <= 8'h00; dr24 <= 8'h00;
+		dr28 <= 8'h00; dr30 <= 8'h00; dr31 <= 8'h00;
 	end
 end
-assign irq = int_st & dr[10][1];
+assign irq = int_st & dr10_1;
 
 // ---- playback ---------------------------------------------------------------------------------
-wire        pen   = dr[9][0] & ~dr[9][6] & on;
-wire [2:0]  fmt   = mode2 ? dr[8][7:5] : {1'b0, dr[8][6:5]};    // 0 8-bit, 1 mu-law, 2 16-bit LE, 3 A-law, 6 16-bit BE
-wire        st    = dr[8][4];
+wire        pen   = dr9[0] & ~dr9[6] & on;
+wire [2:0]  fmt   = mode2 ? dr8[7:5] : {1'b0, dr8[6:5]};        // 0 8-bit, 1 mu-law, 2 16-bit LE, 3 A-law, 6 16-bit BE
+wire        st    = dr8[4];
 wire        w16   = fmt == 3'd2 || fmt == 3'd6;
 wire [2:0]  fbytes = {w16 & st, w16 ^ st, ~(w16 | st)};          // 1, 2 or 4
 
@@ -237,7 +253,7 @@ function automatic logic [16:0] rate(input logic [3:0] r);
 		4'h9: rate = 17'd37800;  4'hB: rate = 17'd44100;  4'hD: rate = 17'd33075;  default: rate = 17'd6615;
 	endcase
 endfunction
-wire [16:0] fs = rate({dr[8][3:1], dr[8][0]});
+wire [16:0] fs = rate(dr8[3:0]);
 logic [31:0] ph;
 logic        tick;
 always_ff @(posedge clk) begin
@@ -275,51 +291,69 @@ function automatic logic [15:0] att(input logic [15:0] v, input logic [7:0] c);
 	att = c[7] ? 16'd0 : 16'($signed(v) >>> c[5:2]);
 endfunction
 
-// the FIFO, filled by DMA
+// the FIFO, filled by DMA; unpacked 1 byte/clock through a single read port and single G.711 decoder
 logic [7:0]  fifo [16];
 logic [3:0]  f_w, f_r;
 logic [4:0]  f_n;
 logic [15:0] cnt;                                                // the playback count, frames left
 logic        pen_q;
-logic [15:0] sl, sr;
+logic [15:0] sl, sr, sl_stg;
+logic [7:0]  lo_b;
+logic [1:0]  rd_rem;
+logic        rd_w16, rd_be, rd_st;
 assign drq = pen && f_n <= 5'd12;
-wire   take = tick && f_n >= {2'b00, fbytes};
+wire         take   = tick && (rd_rem == 2'd0) && (f_n >= {2'b00, fbytes});
+wire         rd_pop = take || (rd_rem != 2'd0);
+wire  [7:0]  fb     = fifo[f_r];
+wire  [15:0] f_dec  = dec8(fmt, fb);
+wire  [15:0] f_word = rd_be ? {lo_b, fb} : {fb, lo_b};
+wire         dma_in = dack && (dack_ch == play_ch) && pen;
 always_ff @(posedge clk) begin
-	pl_frame <= 1'b0;
-	pl_end   <= 1'b0;
-	pen_q    <= pen;
-	if (dack && dack_ch == play_ch && pen) begin fifo[f_w] <= dack_data; f_w <= f_w + 4'd1; end
+	pl_end <= 1'b0;
+	pen_q  <= pen;
+	if (dma_in) begin fifo[f_w] <= dack_data; f_w <= f_w + 4'd1; end
 	if (take) begin
-		// a frame: its bytes from the FIFO's head
-		case (fbytes)
-			3'd1: begin sl <= dec8(fmt, fifo[f_r]); sr <= dec8(fmt, fifo[f_r]); end
-			3'd2: if (w16) begin
-				sl <= fmt == 3'd6 ? {fifo[f_r], fifo[4'(f_r + 1)]} : {fifo[4'(f_r + 1)], fifo[f_r]};
-				sr <= fmt == 3'd6 ? {fifo[f_r], fifo[4'(f_r + 1)]} : {fifo[4'(f_r + 1)], fifo[f_r]};
-			end
-			else begin sl <= dec8(fmt, fifo[f_r]); sr <= dec8(fmt, fifo[4'(f_r + 1)]); end
-			default: begin
-				sl <= fmt == 3'd6 ? {fifo[f_r], fifo[4'(f_r + 1)]} : {fifo[4'(f_r + 1)], fifo[f_r]};
-				sr <= fmt == 3'd6 ? {fifo[4'(f_r + 2)], fifo[4'(f_r + 3)]} : {fifo[4'(f_r + 3)], fifo[4'(f_r + 2)]};
-			end
-		endcase
-		f_r <= f_r + 4'(fbytes);
+		f_r    <= f_r + 4'd1;
+		rd_w16 <= w16;
+		rd_be  <= (fmt == 3'd6);
+		rd_st  <= st;
+		if (fbytes == 3'd1) begin
+			sl     <= f_dec;
+			sr     <= f_dec;
+			rd_rem <= 2'd0;
+		end else if (fbytes == 3'd2) begin
+			if (w16) lo_b <= fb; else sl_stg <= f_dec;
+			rd_rem <= 2'd1;
+		end else begin
+			lo_b   <= fb;
+			rd_rem <= 2'd3;
+		end
 		// the count: at its end PI, and it starts again from the base
-		if (cnt == 16'd0) begin pl_end <= 1'b1; cnt <= {dr[14], dr[15]}; end
+		if (cnt == 16'd0) begin pl_end <= 1'b1; cnt <= {dr14, dr15}; end
 		else cnt <= cnt - 16'd1;
+	end else if (rd_rem != 2'd0) begin
+		f_r    <= f_r + 4'd1;
+		rd_rem <= rd_rem - 2'd1;
+		if (rd_rem == 2'd3)      sl_stg <= f_word;
+		else if (rd_rem == 2'd2) lo_b   <= fb;
+		else begin
+			if (!rd_w16)      begin sl <= sl_stg; sr <= f_dec;  end
+			else if (!rd_st)  begin sl <= f_word; sr <= f_word; end
+			else              begin sl <= sl_stg; sr <= f_word; end
+		end
 	end
-	f_n <= f_n + ((dack && dack_ch == play_ch && pen) ? 5'd1 : 5'd0) - (take ? {2'b00, fbytes} : 5'd0);
-	if (pen && !pen_q) cnt <= {dr[14], dr[15]};
-	if (!pen || reset) begin f_w <= 4'd0; f_r <= 4'd0; f_n <= 5'd0; sl <= 16'd0; sr <= 16'd0; end
+	f_n <= f_n + (dma_in ? 5'd1 : 5'd0) - (rd_pop ? 5'd1 : 5'd0);
+	if (pen && !pen_q) cnt <= {dr14, dr15};
+	if (!pen || reset) begin f_w <= 4'd0; f_r <= 4'd0; f_n <= 5'd0; rd_rem <= 2'd0; sl <= 16'd0; sr <= 16'd0; end
 end
 always_ff @(posedge clk) begin
-	aud_l <= att(sl, dr[6]);
-	aud_r <= att(sr, dr[7]);
+	aud_l <= att(sl, dr6);
+	aud_r <= att(sr, dr7);
 end
 
 // ---- capture: silence, a frame at the rate, offered to DMA channel 0 -------------------------------
-wire        cen    = dr[9][1] & ~dr[9][7] & on;
-wire [7:0]  cfmt_r = mode2 ? dr[28] : dr[8];
+wire        cen    = dr9[1] & ~dr9[7] & on;
+wire [7:0]  cfmt_r = mode2 ? dr28 : dr8;
 wire [2:0]  cfmt   = mode2 ? cfmt_r[7:5] : {1'b0, cfmt_r[6:5]};
 wire        cw16   = cfmt == 3'd2 || cfmt == 3'd6;
 wire [2:0]  cbytes = {cw16 & cfmt_r[4], cw16 ^ cfmt_r[4], ~(cw16 | cfmt_r[4])};
@@ -338,11 +372,11 @@ always_ff @(posedge clk) begin
 	else if (cph + {15'd0, fs} >= 32'(CLK_HZ)) begin cph <= cph + {15'd0, fs} - 32'(CLK_HZ); ctick <= 1'b1; end
 	else cph <= cph + {15'd0, fs};
 	if (ctick) begin
-		if (ccnt == 16'd0) begin cp_end <= 1'b1; ccnt <= mode2 ? {dr[30], dr[31]} : {dr[14], dr[15]}; end
+		if (ccnt == 16'd0) begin cp_end <= 1'b1; ccnt <= mode2 ? {dr30, dr31} : {dr14, dr15}; end
 		else ccnt <= ccnt - 16'd1;
 	end
 	c_pend <= (ctick && c_pend <= 5'd12 ? c_pend + {2'b00, cbytes} : c_pend) - (ctake ? 5'd1 : 5'd0);
-	if (cen && !cen_q) ccnt <= mode2 ? {dr[30], dr[31]} : {dr[14], dr[15]};
+	if (cen && !cen_q) ccnt <= mode2 ? {dr30, dr31} : {dr14, dr15};
 	if (!cen || reset) c_pend <= 5'd0;
 end
 

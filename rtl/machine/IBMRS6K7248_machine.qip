@@ -25,5 +25,6 @@ set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) I
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) IBMRS6K7248_atapi.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) IBMRS6K7248_idehd.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) IBMRS6K7248_machine.sv]
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) IBMRS6K7248_bus_cdc.sv]
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) IBMRS6K7248_l2cache.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) IBMRS6K7248_system.sv]
-set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) IBMRS6K7248_sdram.sv]

@@ -9,9 +9,11 @@ derive_clock_uncertainty
 # a group is made only for each counter that exists. What crosses between
 # them is safe by construction (DSPPC604_memcdc's toggles; the reset and the
 # quasi-static options through two flip-flops), as in MacPPC7300.
-set pll_groups {}
+# Decouple each core PLL output from sys_top clocks (including spi_sck) and
+# from each other; Quartus may merge identical-rate counters so skip empty sets.
 foreach i {0 1 2} {
-	set c [get_clocks -nowarn "*|pll|pll_inst|altera_pll_i|*\[$i\].*|divclk"]
-	if {[get_collection_size $c] > 0} { lappend pll_groups -group $c }
+	set c [get_clocks -nowarn "emu|pll|pll_inst|altera_pll_i|*\[$i\]*|divclk"]
+	if {[get_collection_size $c] > 0} {
+		set_clock_groups -asynchronous -group $c
+	}
 }
-set_clock_groups -asynchronous {*}$pll_groups

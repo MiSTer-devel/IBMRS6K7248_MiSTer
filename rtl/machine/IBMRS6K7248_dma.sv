@@ -30,8 +30,8 @@
 //  memory gave; a write transfer: it gives dev_data) and tc on the last.
 //  Then the address steps, the count steps down; past 0, TC: the status
 //  bit, and the channel reloads (auto-initialise) or masks itself. The
-//  address carries into the page past a 64 KB boundary (the 82378's, as
-//  QEMU's PReP DMA: the firmware's diskette reads run across them, a
+//  address carries into the page past a 64 KB boundary (per Intel 82378ZB
+//  SIO: the firmware's diskette reads run across 64 KB boundaries, a
 //  cylinder of 18 KB DMA'd straight into a file being loaded; an 8237's
 //  wrap put the rest at the page's start): a current page per channel, the
 //  page register's when it or the base address is written, read back as
@@ -77,7 +77,16 @@ module IBMRS6K7248_dma
 );
 
 // ---- registers ----------------------------------------------------------------------------
-logic [15:0] base_a [8], cur_a [8], base_c [8], cur_c [8];
+// Base address/count (32 x 8) and current address/count + S/G table pointer (64 x 8) in M10K
+(* ramstyle = "M10K, no_rw_check" *) logic [7:0] base_ram [32];
+(* ramstyle = "M10K, no_rw_check" *) logic [7:0] cur_ram  [64];
+logic [7:0]  base_q, cur_q;
+logic        cur_rd;
+logic [15:0] w_base_a, w_base_c, w_cur_a, w_cur_c;
+logic [31:0] w_sg_ptr;
+logic [1:0]  ra_i, cap_i;
+logic        cap_v, rd_done;
+logic [3:0]  ovw_ac, ovw_sg;
 logic [7:0]  page [8], hpage [8];
 logic [7:0]  cur_pg [8];                // the page a transfer is at (the page register, carried into)
 logic [5:0]  mode [8];                  // the mode register's bits 7:2
@@ -88,13 +97,15 @@ logic [7:0]  cmd1, cmd2;
 logic        ff1, ff2;                  // the byte pointers
 logic [7:0]  ext1, ext2;                // the extended mode registers (40B, 4D6)
 // 410-43F and the scratch bytes 80-8F as written, only read back: one block RAM (0-2F, 30-3F)
-logic [7:0]  rb [64];
+(* ramstyle = "M10K, no_rw_check" *) logic [7:0] rb [64];
 logic [7:0]  rb_q;                       // a read of one, a clock later
 logic        rb_rd;                      // ... the read was one of them
 logic [7:0]  rdata_r;                    // the other reads' answers
 logic [7:0]  temp;                      // the last byte read (the temporary register)
 // the engine's (below): the channel served, its step or its TC
-typedef enum logic [3:0] {T_IDLE, T_RD, T_WR, T_DONE, T_GAP, T_SG, T_SG_W, T_LD, T_LD2} tst_t;
+typedef enum logic [3:0] {
+	T_IDLE, T_LD, T_LD2, T_RD, T_WR, T_DONE, T_WB_PRE, T_WB, T_GAP, T_SG_LD, T_SG, T_SG_W, T_SG_WB
+} tst_t;
 tst_t        ts;
 logic [2:0]  ch;
 assign dev_ch = ch;
@@ -108,7 +119,6 @@ logic [56:0] sg_q;
 logic [31:0] sg_wa;
 logic [23:0] sg_wc;
 logic        sg_wl;
-logic [31:0] sg_ptr [8];                // the next entry's address
 logic        sg_go_step, sg_go_next, sg_go_end;   // the engine's (below)
 logic        sg_loaded;
 logic [31:0] sg_new_a, sg_new_c;
@@ -140,19 +150,42 @@ wire [3:0]  pch     = port_ch(port[3:0]);
 wire        rb_p    = (sg_p && port[5:3] != 3'b011) || (pg && !pch[3]);      // a byte the RAM keeps (not 418-41F, the page registers)
 wire  [5:0] rb_a    = sg_p ? 6'(port - 16'h0410) : {2'b11, port[3:0]};
 initial begin
-	for (int i = 0; i < 64; i++) rb[i] = 8'h00;
+	for (int i = 0; i < 32; i++) base_ram[i] = 8'h00;
+	for (int i = 0; i < 64; i++) begin rb[i] = 8'h00; cur_ram[i] = 8'h00; end
 end
-always_ff @(posedge clk) begin
-	if (sel && we && rb_p) rb[rb_a] <= wdata;
-	rb_q  <= rb[rb_a];
-	if (sel) rb_rd <= !we && rb_p;
-	if (reset) rb_rd <= 1'b0;
-end
-assign rdata = rb_rd ? rb_q : rdata_r;
 // a register access: the controller (0 or 1) and its register number (0-15)
 wire        ctl     = d2;
 wire [3:0]  rn      = d2 ? d2r : port[3:0];
 wire [2:0]  rch     = {ctl, rn[2:1]};                                      // a channel's address or count
+wire        ff_cur  = ctl ? ff2 : ff1;
+wire        ac_p    = (d1 || d2) && (rn < 4'd8);
+wire        sgp_p   = sg_p && port[5];
+wire        h_cwe   = sel && we && (ac_p || sgp_p);
+wire        h_cre   = sel && !we && ac_p;
+wire [5:0]  h_ca    = sgp_p ? {port[4:2], 1'b1, port[1:0]} : {rch, 1'b0, rn[0], ff_cur};
+wire        e_cwe   = !sel && ((ts == T_WB && !ovw_ac[ra_i]) || (ts == T_SG_WB && !ovw_sg[ra_i]));
+wire [5:0]  e_ca    = {ch, (ts == T_SG_LD || ts == T_SG_WB), ra_i};
+wire [31:0] wb_vec  = (ts == T_SG_WB) ? w_sg_ptr : {w_cur_c, w_cur_a};
+wire [7:0]  e_cd    = wb_vec[{ra_i, 3'b000} +: 8];
+wire        cur_we  = h_cwe || e_cwe;
+wire [5:0]  cur_wa  = h_cwe ? h_ca : e_ca;
+wire [7:0]  cur_wd  = h_cwe ? wdata : e_cd;
+wire [5:0]  cur_ra  = h_cre ? h_ca : e_ca;
+
+always_ff @(posedge clk) begin
+	if (sel && we && rb_p) rb[rb_a] <= wdata;
+	rb_q <= rb[rb_a];
+	if (sel && we && ac_p) base_ram[{rch, rn[0], ff_cur}] <= wdata;
+	base_q <= base_ram[{ch, ra_i}];
+	if (cur_we) cur_ram[cur_wa] <= cur_wd;
+	cur_q <= cur_ram[cur_ra];
+	if (sel) begin
+		rb_rd  <= !we && rb_p;
+		cur_rd <= !we && ac_p;
+	end
+	if (reset) begin rb_rd <= 1'b0; cur_rd <= 1'b0; end
+end
+assign rdata = rb_rd ? rb_q : cur_rd ? cur_q : rdata_r;
 
 // the entry RAM: read for the channel taken, written with the working copy's every change (the same clock)
 wire [31:0] sg_wa_n = mode[ch][3] ? sg_wa - (ch[2] ? 32'd2 : 32'd1) : sg_wa + (ch[2] ? 32'd2 : 32'd1);
@@ -168,16 +201,8 @@ always_ff @(posedge clk) begin
 		if (we) begin
 			if (d1 || d2) begin
 				if (rn < 4'd8) begin
-					// a channel's address (even) or count (odd), low byte then high; base and current
-					if (!rn[0]) begin
-						if (!(ctl ? ff2 : ff1)) begin base_a[rch][7:0]  <= wdata; cur_a[rch][7:0]  <= wdata; end
-						else                    begin base_a[rch][15:8] <= wdata; cur_a[rch][15:8] <= wdata; end
-						cur_pg[rch] <= page[rch];
-					end
-					else begin
-						if (!(ctl ? ff2 : ff1)) begin base_c[rch][7:0]  <= wdata; cur_c[rch][7:0]  <= wdata; end
-						else                    begin base_c[rch][15:8] <= wdata; cur_c[rch][15:8] <= wdata; end
-					end
+					// a channel's address (even) or count (odd), low byte then high; base and current (in base_ram/cur_ram)
+					if (!rn[0]) cur_pg[rch] <= page[rch];
 					if (ctl) ff2 <= ~ff2; else ff1 <= ~ff1;
 				end
 				else case (rn)
@@ -210,18 +235,13 @@ always_ff @(posedge clk) begin
 					if (wdata[1:0] == 2'b10) begin sg_on[port[2:0]] <= 1'b0; sg_load[port[2:0]] <= 1'b0; end
 					sg_int[port[2:0]] <= 1'b0;
 				end
-				if (port[5] && port[1:0] == 2'b00) sg_ptr[port[4:2]][7:0]   <= wdata;   // 420-43F: the pointers
-				if (port[5] && port[1:0] == 2'b01) sg_ptr[port[4:2]][15:8]  <= wdata;
-				if (port[5] && port[1:0] == 2'b10) sg_ptr[port[4:2]][23:16] <= wdata;
-				if (port[5] && port[1:0] == 2'b11) sg_ptr[port[4:2]][31:24] <= wdata;
+				// 420-43F pointers written to cur_ram above
 			end
 		end
 		else begin
 			rdata_r <= 8'h00;
 			if (d1 || d2) begin
 				if (rn < 4'd8) begin
-					if (!rn[0]) rdata_r <= (ctl ? ff2 : ff1) ? cur_a[rch][15:8] : cur_a[rch][7:0];
-					else        rdata_r <= (ctl ? ff2 : ff1) ? cur_c[rch][15:8] : cur_c[rch][7:0];
 					if (ctl) ff2 <= ~ff2; else ff1 <= ~ff1;
 				end
 				else case (rn)
@@ -251,7 +271,6 @@ always_ff @(posedge clk) begin
 		sg_wa       <= sg_new_a;
 		sg_wc       <= sg_new_c[23:0];
 		sg_wl       <= sg_new_c[31];
-		sg_ptr[ch]  <= sg_ptr[ch] + 32'd8;
 	end
 	if (sg_go_step) begin
 		sg_wa <= sg_wa_n;
@@ -267,16 +286,14 @@ always_ff @(posedge clk) begin
 	end
 	if (go_tc) begin
 		tc_st[ch] <= 1'b1;
-		if (mode[ch][2]) begin cur_a[ch] <= base_a[ch]; cur_c[ch] <= base_c[ch]; cur_pg[ch] <= page[ch]; end    // auto-initialise
+		if (mode[ch][2]) cur_pg[ch] <= page[ch];           // auto-initialise
 		else mask[ch] <= 1'b1;
 		req_sw[ch] <= 1'b0;
 	end
 	else if (go_step) begin
-		cur_a[ch] <= mode[ch][3] ? cur_a[ch] - 16'd1 : cur_a[ch] + 16'd1;
-		cur_c[ch] <= cur_c[ch] - 16'd1;
 		// past a 64 KB boundary (128 KB on 5-7: the page's bits 7:1) the page steps too
-		if (!mode[ch][3] && cur_a[ch] == 16'hFFFF) cur_pg[ch] <= cur_pg[ch] + (ch[2] ? 8'd2 : 8'd1);
-		if ( mode[ch][3] && cur_a[ch] == 16'h0000) cur_pg[ch] <= cur_pg[ch] - (ch[2] ? 8'd2 : 8'd1);
+		if (!mode[ch][3] && w_cur_a == 16'hFFFF) cur_pg[ch] <= cur_pg[ch] + (ch[2] ? 8'd2 : 8'd1);
+		if ( mode[ch][3] && w_cur_a == 16'h0000) cur_pg[ch] <= cur_pg[ch] - (ch[2] ? 8'd2 : 8'd1);
 	end
 
 	if (reset) begin
@@ -298,41 +315,87 @@ always_comb
 
 logic        w16;                                   // a 16-bit channel's transfer
 wire  [31:0] ta = sg_on[ch] ? sg_wa :
-                  ch[2] ? {hpage[ch], cur_pg[ch][7:1], cur_a[ch], 1'b0} : {hpage[ch], cur_pg[ch], cur_a[ch]};
+                  ch[2] ? {hpage[ch], cur_pg[ch][7:1], w_cur_a, 1'b0} : {hpage[ch], cur_pg[ch], w_cur_a};
 wire  [1:0]  ttype = mode[ch][1:0];                 // 00 verify, 01 write (to memory), 10 read (from memory)
 
 // (dm_addr registered with dm_req: the channel's address mux stays out of the masters' arbiter)
 
 always_ff @(posedge clk) begin
-	dack    <= 1'b0;
-	tc      <= 1'b0;
-	go_step <= 1'b0;
-	go_tc   <= 1'b0;
+	dack       <= 1'b0;
+	tc         <= 1'b0;
+	go_step    <= 1'b0;
+	go_tc      <= 1'b0;
 	sg_go_step <= 1'b0;
 	sg_go_next <= 1'b0;
 	sg_go_end  <= 1'b0;
 	sg_loaded  <= 1'b0;
+	cap_v      <= 1'b0;
+
 	case (ts)
 		T_IDLE: begin
 			if (|sg_load) begin                            // a list's next entry first
 				for (int i = 7; i >= 0; i--) if (sg_load[i]) ch <= 3'(i);
-				ts <= T_SG;
+				ra_i    <= 2'd0;
+				rd_done <= 1'b0;
+				ovw_sg  <= 4'b0000;
+				ts      <= T_SG_LD;
 			end
 			else begin
 				for (int i = 7; i >= 0; i--) if (want[i]) ch <= 3'(i);
+				ra_i    <= 2'd0;
+				rd_done <= 1'b0;
+				ovw_ac  <= 4'b0000;
 				if (|want) ts <= T_LD;
 			end
 		end
-		T_LD:  ts <= T_LD2;                                // the channel's entry out of the RAM (sg_q)
+		T_LD: begin
+			if (sg_on[ch]) ts <= T_LD2;                    // the channel's entry out of the RAM (sg_q)
+			else begin
+				if (cap_v) begin
+					if (!ovw_ac[cap_i]) case (cap_i)
+						2'd0: begin w_cur_a[7:0]  <= cur_q; w_base_a[7:0]  <= base_q; end
+						2'd1: begin w_cur_a[15:8] <= cur_q; w_base_a[15:8] <= base_q; end
+						2'd2: begin w_cur_c[7:0]  <= cur_q; w_base_c[7:0]  <= base_q; end
+						default: begin w_cur_c[15:8] <= cur_q; w_base_c[15:8] <= base_q; end
+					endcase
+					if (cap_i == 2'd3) ts <= T_RD;
+				end
+				if (!rd_done && !sel) begin
+					cap_v <= 1'b1;
+					cap_i <= ra_i;
+					if (ra_i == 2'd3) rd_done <= 1'b1;
+					else ra_i <= ra_i + 2'd1;
+				end
+			end
+		end
 		T_LD2: ts <= T_RD;                                 // ... into the working copy
-		T_SG: begin dm_we <= 1'b0; dm_be <= 8'hFF; dm_addr <= sg_ptr[ch][31:3]; dm_req <= 1'b1; ts <= T_SG_W; end
+		T_SG_LD: begin
+			if (cap_v) begin
+				if (!ovw_sg[cap_i]) w_sg_ptr[{cap_i, 3'b000} +: 8] <= cur_q;
+				if (cap_i == 2'd3) ts <= T_SG;
+			end
+			if (!rd_done && !sel) begin
+				cap_v <= 1'b1;
+				cap_i <= ra_i;
+				if (ra_i == 2'd3) rd_done <= 1'b1;
+				else ra_i <= ra_i + 2'd1;
+			end
+		end
+		T_SG: begin dm_we <= 1'b0; dm_be <= 8'hFF; dm_addr <= w_sg_ptr[31:3]; dm_req <= 1'b1; ts <= T_SG_W; end
 		T_SG_W: if (dm_ack) begin
 			// the entry: the address (bytes 0-3), the count and the last flag (4-7), little-endian
 			dm_req    <= 1'b0;
 			sg_new_a  <= {dm_rdata[39:32], dm_rdata[47:40], dm_rdata[55:48], dm_rdata[63:56]};
 			sg_new_c  <= {dm_rdata[7:0], dm_rdata[15:8], dm_rdata[23:16], dm_rdata[31:24]};
 			sg_loaded <= 1'b1;
-			ts        <= T_GAP;
+			w_sg_ptr  <= w_sg_ptr + 32'd8;
+			ra_i      <= 2'd0;
+			ovw_sg    <= 4'b0000;
+			ts        <= T_SG_WB;
+		end
+		T_SG_WB: if (!sel) begin
+			if (ra_i == 2'd3) ts <= T_GAP;
+			else ra_i <= ra_i + 2'd1;
 		end
 		T_RD: begin
 			w16     <= ch[2];
@@ -369,16 +432,54 @@ always_ff @(posedge clk) begin
 					else sg_go_next <= 1'b1;
 				end
 				else sg_go_step <= 1'b1;
+				ts <= T_GAP;
 			end
 			else begin
-				tc <= cur_c[ch] == 16'd0;
-				if (cur_c[ch] == 16'd0) go_tc <= 1'b1; else go_step <= 1'b1;
+				tc <= w_cur_c == 16'd0;
+				if (w_cur_c == 16'd0) begin
+					go_tc <= 1'b1;
+					ts    <= mode[ch][2] ? T_WB_PRE : T_GAP;
+				end else begin
+					go_step <= 1'b1;
+					ts      <= T_WB_PRE;
+				end
 			end
-			ts      <= T_GAP;
+		end
+		T_WB_PRE: begin
+			if (go_tc && mode[ch][2]) begin
+				w_cur_a <= w_base_a;
+				w_cur_c <= w_base_c;
+			end else if (go_step) begin
+				w_cur_a <= mode[ch][3] ? w_cur_a - 16'd1 : w_cur_a + 16'd1;
+				w_cur_c <= w_cur_c - 16'd1;
+			end
+			ra_i   <= 2'd0;
+			ovw_ac <= 4'b0000;
+			ts     <= T_WB;
+		end
+		T_WB: if (!sel) begin
+			if (ra_i == 2'd3) ts <= T_GAP;
+			else ra_i <= ra_i + 2'd1;
 		end
 		default: ts <= T_IDLE;                              // T_GAP: the device drops DREQ if it is full
 	endcase
-	if (reset) begin ts <= T_IDLE; dm_req <= 1'b0; end
+
+	if (ts != T_IDLE && sel && we) begin
+		if (ac_p && rch == ch) begin
+			ovw_ac[{rn[0], ff_cur}] <= 1'b1;
+			case ({rn[0], ff_cur})
+				2'b00: begin w_base_a[7:0]  <= wdata; w_cur_a[7:0]  <= wdata; end
+				2'b01: begin w_base_a[15:8] <= wdata; w_cur_a[15:8] <= wdata; end
+				2'b10: begin w_base_c[7:0]  <= wdata; w_cur_c[7:0]  <= wdata; end
+				default: begin w_base_c[15:8] <= wdata; w_cur_c[15:8] <= wdata; end
+			endcase
+		end
+		if (sgp_p && port[4:2] == ch) begin
+			ovw_sg[port[1:0]] <= 1'b1;
+			w_sg_ptr[{port[1:0], 3'b000} +: 8] <= wdata;
+		end
+	end
+	if (reset) begin ts <= T_IDLE; dm_req <= 1'b0; cap_v <= 1'b0; end
 end
 
 endmodule

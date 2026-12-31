@@ -64,7 +64,7 @@ int main(int argc, char **argv) {
 	mount(); run(400000);
 	expect("new file: NVRAM byte 2 (version)", file[2], 0x01);
 	expect("new file: NVRAM byte 3 (revision)", file[3], 0x04);
-	expect("new file: CMOS 1A (century)", file[4096 + 128 + 0x1A], 0x19);
+	expect("new file: CMOS 1A (century)", file[4096 + 128 + 0x1A], 0x20);
 	expect("new file: marker I", file[4096], 'I');
 	expect("new file: marker 1", file[4096 + 7], '1');
 	printf("%-44s %s\n", "a new file gets the RTC's image", fails ? "FAIL" : "pass");

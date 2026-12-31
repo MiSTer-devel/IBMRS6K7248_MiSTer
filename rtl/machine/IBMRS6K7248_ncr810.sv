@@ -277,6 +277,20 @@ function automatic logic [31:0] dw_word(input logic [63:0] d, input logic h);
 	return {w[7:0], w[15:8], w[23:16], w[31:24]};
 endfunction
 
+// Shared combinational datapaths across mutually exclusive SCRIPTS states
+wire [6:0]  eng_ra    = (est == E_MM_RD) ? dnad[6:0] : reg_adr;
+wire [7:0]  eng_rv    = reg_rd(eng_ra);
+wire [31:0] host_rdat = {reg_rd({off[6:2], 2'd0}), reg_rd({off[6:2], 2'd1}),
+                         reg_rd({off[6:2], 2'd2}), reg_rd({off[6:2], 2'd3})};
+wire [31:0] rel_base  = (est == E_DECODE) ? dsa : dsp;
+wire [23:0] rel_off   = (est == E_DECODE && ins0[31:30] == 2'b01) ? ins0[23:0] : dsps[23:0];
+wire [31:0] rel_sum   = rel_base + sext24(rel_off);
+wire [31:0] dm_word   = dw_word(dm_rdata, (est == E_FETCH) ? dsp[2] : d_addr[2]);
+wire [7:0]  rc_byte   = dw_byte(rc_data, dnad[2:0]);
+wire [7:0]  mm_wr_b   = mm_src_io ? mm_byte : rc_byte;
+wire [31:0] wb_ins_a  = (est == E_MM_WR) ? mm_dst : dnad;
+wire [7:0]  wb_ins_b  = (est == E_MM_WR) ? mm_wr_b : sb_tdata;
+
 always_ff @(posedge clk) begin
 	d_done <= 1'b0; d_err <= 1'b0;
 	if (reset || srst) begin dmst <= D_IDLE; dm_req <= 1'b0; end
@@ -323,7 +337,12 @@ endtask
 always_ff @(posedge clk) begin
 	logic [7:0] set_s0, set_ds;
 	logic [2:0] set_s1;
+	logic       do_wb_flush, do_wb_ins, eng_rwe;
+	logic [6:0] eng_rwa;
+	logic [7:0] eng_rwd;
 	set_s0 = 8'd0; set_ds = 8'd0; set_s1 = 3'd0;
+	do_wb_flush = 1'b0; do_wb_ins = 1'b0; eng_rwe = 1'b0;
+	eng_rwa = reg_adr; eng_rwd = 8'h00;
 	sb_sel <= 1'b0; sb_ack <= 1'b0;
 	d_go <= 1'b0;
 	set_ma <= 1'b0;
@@ -345,16 +364,15 @@ always_ff @(posedge clk) begin
 		sb_atn <= 1'b0; sb_ackhold <= 1'b0; sb_rst <= 1'b0;
 		est <= E_IDLE; wb_valid <= 1'b0; rc_valid <= 1'b0; fcnt <= 3'd0;
 	end
+	if (!reset && sel && !we) rdata <= host_rdat;
 	if (reset) ;
 	else if (srst) begin
 		// ISTAT.SRST holds the chip in reset until the host clears it
 		if (sel && we && off[6:2] == 5'h05 && be[3] && !wdata[30]) srst <= 1'b0;
-		if (sel && !we) rdata <= {reg_rd({off[6:2], 2'd0}), reg_rd({off[6:2], 2'd1}), reg_rd({off[6:2], 2'd2}), reg_rd({off[6:2], 2'd3})};
 	end else begin
 		// ------------------------------------------------ the host's register access
 		if (sel) begin
 			if (!we) begin
-				rdata <= {reg_rd({off[6:2], 2'd0}), reg_rd({off[6:2], 2'd1}), reg_rd({off[6:2], 2'd2}), reg_rd({off[6:2], 2'd3})};
 				// reads that clear (and unstack)
 				if (off[6:2] == 5'h03 && be[3]) begin dstat_st <= dstat_pend; dstat_pend <= 7'd0; end      // DSTAT (0C)
 				if (off[6:2] == 5'h10 && be[1]) begin sist0_st <= sist0_pend; sist0_pend <= 8'd0; end      // SIST0 (42)
@@ -403,19 +421,16 @@ always_ff @(posedge clk) begin
 				if (d_idle && !wb_valid) begin
 					d_go <= 1'b1; dm_we <= 1'b0; d_addr <= dsp; dm_be <= 8'hFF;
 				end else if (wb_valid && d_idle) begin
-					d_go <= 1'b1; dm_we <= 1'b1; d_addr <= {wb_addr, 3'd0}; dm_be <= wb_be; dm_wdata <= wb_data;
-					wb_valid <= 1'b0;
+					do_wb_flush = 1'b1;
 					est <= E_FLUSH; fl_next <= 1'b1;                    // write back, then fetch again
 				end
 				if (d_done && !dm_we) begin
-					logic [31:0] w;
-					w = dw_word(dm_rdata, dsp[2]);
 					if (d_err) begin set_ds[5] = 1'b1; set_ma <= 1'b1; est <= E_IDLE; end
 					else begin
 						case (fcnt)
-							3'd0: begin ins0 <= w; dcmd <= w[31:24]; dbc <= w[23:0]; end
-							3'd1: begin dsps <= w; dnad <= w; end
-							default: mm_dst <= w;                // a memory move's destination (TEMP stays: real chips keep it)
+							3'd0: begin ins0 <= dm_word; dcmd <= dm_word[31:24]; dbc <= dm_word[23:0]; end
+							3'd1: begin dsps <= dm_word; dnad <= dm_word; end
+							default: mm_dst <= dm_word;          // a memory move's destination (TEMP stays: real chips keep it)
 						endcase
 						dsp <= dsp + 32'd4;
 						fcnt <= fcnt + 3'd1;
@@ -435,8 +450,8 @@ always_ff @(posedge clk) begin
 						else if (ins0[28] || ins0[29]) begin
 							// table indirect (DSA + offset) or indirect: the count and address
 							d_go <= 1'b1; dm_we <= 1'b0; dm_be <= 8'hFF;
-							d_addr <= ins0[28] ? dsa + sext24(dsps[23:0]) : dsps;
-							if (ins0[28]) adder <= dsa + sext24(dsps[23:0]);
+							d_addr <= ins0[28] ? rel_sum : dsps;
+							if (ins0[28]) adder <= rel_sum;
 							est <= E_IND;
 						end else if (dbc == 24'd0) begin set_ds[0] = 1'b1; est <= E_IDLE; end
 						else est <= E_BM_WAIT;
@@ -448,7 +463,7 @@ always_ff @(posedge clk) begin
 							logic [7:0] src, res;
 							logic [8:0] sum;
 							logic       c_out;
-							src = ins0[29:27] == 3'b101 ? sfbr : reg_rd(reg_adr);
+							src = ins0[29:27] == 3'b101 ? sfbr : eng_rv;
 							sum = {1'b0, src} + {1'b0, reg_imm} + {8'd0, ins0[26:24] == 3'b111 && carry};
 							c_out = carry;
 							case (ins0[26:24])
@@ -462,22 +477,14 @@ always_ff @(posedge clk) begin
 							endcase
 							carry <= c_out;
 							if (ins0[29:27] == 3'b110) sfbr <= res;
-							else case (reg_adr)
-								7'h01: begin scntl1 <= res; sb_rst <= res[3]; if (res[3] && !scntl1[3]) set_s0[1] = 1'b1; end   // our own RST, as from the host
-								7'h14: begin sigp <= res[5]; sem <= res[4]; end
-								7'h1B: ctest3_w <= res & 8'hFB;
-								7'h2C: dsp[7:0] <= res; 7'h2D: dsp[15:8] <= res; 7'h2E: dsp[23:16] <= res; 7'h2F: dsp[31:24] <= res;
-								7'h3B: dcntl <= res & 8'hFB;
-								7'h4F: stest3_w <= res & 8'hFD;
-								default: reg_wr(reg_adr, res);
-							endcase
+							else begin eng_rwe = 1'b1; eng_rwa = reg_adr; eng_rwd = res; end
 							est <= E_FETCH;
 						end else case (ins0[29:27])
 							3'b000: begin                                   // SELECT
 								if (ins0[25]) begin
 									// table indirect: SCNTL3, the ID and SXFER from DSA + offset
 									d_go <= 1'b1; dm_we <= 1'b0; dm_be <= 8'hFF;
-									d_addr <= dsa + sext24(ins0[23:0]); adder <= dsa + sext24(ins0[23:0]);
+									d_addr <= rel_sum; adder <= rel_sum;
 									est <= E_IND;
 								end else begin
 									sdid <= {4'd0, ins0[19:16]}; est <= E_SEL;
@@ -512,16 +519,14 @@ always_ff @(posedge clk) begin
 
 			// the indirect fetches: block move {count, address}, select {SCNTL3, ID, SXFER}
 			E_IND: if (d_done) begin
-				logic [31:0] w;
-				w = dw_word(dm_rdata, d_addr[2]);
 				if (d_err) begin set_ds[5] = 1'b1; set_ma <= 1'b1; est <= E_IDLE; end
 				else if (ins0[31:30] == 2'b01) begin
-					scntl3 <= w[31:24]; sdid <= {4'd0, w[19:16]}; sxfer <= w[15:8]; est <= E_SEL;
+					scntl3 <= dm_word[31:24]; sdid <= {4'd0, dm_word[19:16]}; sxfer <= dm_word[15:8]; est <= E_SEL;
 				end else if (fcnt == 3'd0 && ins0[28]) begin
-					dbc <= w[23:0]; fcnt <= 3'd1;
+					dbc <= dm_word[23:0]; fcnt <= 3'd1;
 					d_go <= 1'b1; d_addr <= d_addr + 32'd4;
 				end else begin
-					dnad <= w;
+					dnad <= dm_word;
 					fcnt <= 3'd0;
 					if (dbc == 24'd0 && !(ins0[28] && fcnt == 3'd0)) begin set_ds[0] = 1'b1; est <= E_IDLE; end
 					else est <= E_BM_WAIT;
@@ -543,19 +548,12 @@ always_ff @(posedge clk) begin
 			// IN: the byte into the write buffer
 			E_BM_BYTE: begin
 				if (wb_valid && wb_addr != dnad[31:3]) begin
-					if (d_idle) begin
-						d_go <= 1'b1; dm_we <= 1'b1; d_addr <= {wb_addr, 3'd0}; dm_be <= wb_be; dm_wdata <= wb_data;
-						wb_valid <= 1'b0;
-					end
+					if (d_idle) do_wb_flush = 1'b1;
 				end else if (d_idle) begin
-					logic [7:0] b;
-					b = sb_tdata;
-					if (!wb_valid) begin wb_valid <= 1'b1; wb_addr <= dnad[31:3]; wb_be <= 8'h80 >> dnad[2:0]; end
-					else wb_be[7 - dnad[2:0]] <= 1'b1;
-					wb_data[63 - 8 * dnad[2:0] -: 8] <= b;
+					do_wb_ins = 1'b1;
 					rc_valid <= 1'b0;
-					sidl <= b;
-					if (first_byte) sfbr <= b;
+					sidl <= sb_tdata;
+					if (first_byte) sfbr <= sb_tdata;
 					first_byte <= 1'b0;
 					dnad <= dnad + 32'd1; dbc <= dbc - 24'd1;
 					sb_ack <= 1'b1;
@@ -568,10 +566,8 @@ always_ff @(posedge clk) begin
 			// OUT: the byte (from the read cache), then give it
 			E_BM_RD: begin
 				if (rc_valid && rc_addr == dnad[31:3]) est <= E_BM_GIVE;
-				else if (wb_valid && d_idle) begin
-					d_go <= 1'b1; dm_we <= 1'b1; d_addr <= {wb_addr, 3'd0}; dm_be <= wb_be; dm_wdata <= wb_data;
-					wb_valid <= 1'b0;
-				end else if (d_idle && !wb_valid) begin
+				else if (wb_valid && d_idle) do_wb_flush = 1'b1;
+				else if (d_idle && !wb_valid) begin
 					d_go <= 1'b1; dm_we <= 1'b0; d_addr <= dnad; dm_be <= 8'hFF;
 				end
 				if (d_done) begin
@@ -580,10 +576,8 @@ always_ff @(posedge clk) begin
 				end
 			end
 			E_BM_GIVE: begin
-				logic [7:0] b;
-				b = dw_byte(rc_data, dnad[2:0]);
-				sb_idata <= b; sodl <= b;
-				if (first_byte) sfbr <= b;
+				sb_idata <= rc_byte; sodl <= rc_byte;
+				if (first_byte) sfbr <= rc_byte;
 				first_byte <= 1'b0;
 				// MESSAGE OUT: ATN drops before the last byte
 				if (dbc == 24'd1 && sb_phase == 3'b110) sb_atn <= 1'b0;
@@ -620,7 +614,7 @@ always_ff @(posedge clk) begin
 			E_WDISC: if (!sb_bsy) begin con <= 1'b0; sb_ackhold <= 1'b0; est <= E_FETCH; end
 			E_WRESEL: if (sigp) begin
 				// SIGP: the alternate address (nothing reselects in phase 1)
-				dsp <= ins0[26] ? dsp + sext24(dsps[23:0]) : dsps;
+				dsp <= ins0[26] ? rel_sum : dsps;
 				est <= E_FETCH;
 			end
 
@@ -643,8 +637,8 @@ always_ff @(posedge clk) begin
 				take = ins0[19] ? cnd : !cnd;
 				if (!ins0[17] && !ins0[18] && !ins0[21]) take = ins0[19];     // no test: bit 19 (the assemblers' "always" sets it)
 				if (take) case (ins0[29:27])
-					3'b000: begin dsp <= ins0[23] ? dsp + sext24(dsps[23:0]) : dsps; est <= E_FETCH; end
-					3'b001: begin temp <= dsp; dsp <= ins0[23] ? dsp + sext24(dsps[23:0]) : dsps; est <= E_FETCH; end
+					3'b000: begin dsp <= ins0[23] ? rel_sum : dsps; est <= E_FETCH; end
+					3'b001: begin temp <= dsp; dsp <= ins0[23] ? rel_sum : dsps; est <= E_FETCH; end
 					3'b010: begin dsp <= temp; est <= E_FETCH; end
 					default:
 						if (ins0[20]) begin intf <= 1'b1; est <= E_FETCH; end                 // INTFLY
@@ -657,14 +651,12 @@ always_ff @(posedge clk) begin
 			E_MM_RD: begin
 				if (mm_src_io) begin
 					// I/O space: our own registers, or a bus fault
-					if (mm_src_self) begin mm_byte <= reg_rd(dnad[6:0]); est <= E_MM_WR; end
+					if (mm_src_self) begin mm_byte <= eng_rv; est <= E_MM_WR; end
 					else begin set_ds[5] = 1'b1; est <= E_FLUSH; fl_next <= 1'b0; end
 				end
 				else if (rc_valid && rc_addr == dnad[31:3]) est <= E_MM_WR;
-				else if (wb_valid && d_idle) begin
-					d_go <= 1'b1; dm_we <= 1'b1; d_addr <= {wb_addr, 3'd0}; dm_be <= wb_be; dm_wdata <= wb_data;
-					wb_valid <= 1'b0;
-				end else if (d_idle && !wb_valid) begin
+				else if (wb_valid && d_idle) do_wb_flush = 1'b1;
+				else if (d_idle && !wb_valid) begin
 					d_go <= 1'b1; dm_we <= 1'b0; d_addr <= dnad; dm_be <= 8'hFF;
 				end
 				if (d_done) begin
@@ -673,34 +665,19 @@ always_ff @(posedge clk) begin
 				end
 			end
 			E_MM_WR: begin
-				logic [7:0] b;
-				b = mm_src_io ? mm_byte : dw_byte(rc_data, dnad[2:0]);
 				if (mm_dst_io) begin
 					// I/O space: our own registers (as a register write from SCRIPTS), or a bus fault
 					if (mm_dst_self) begin
-						case (mm_dst[6:0])
-							7'h01: begin scntl1 <= b; sb_rst <= b[3]; if (b[3] && !scntl1[3]) set_s0[1] = 1'b1; end
-							7'h14: begin sigp <= b[5]; sem <= b[4]; end
-							7'h1B: ctest3_w <= b & 8'hFB;
-							7'h2C: dsp[7:0] <= b; 7'h2D: dsp[15:8] <= b; 7'h2E: dsp[23:16] <= b; 7'h2F: dsp[31:24] <= b;
-							7'h3B: dcntl <= b & 8'hFB;
-							7'h4F: stest3_w <= b & 8'hFD;
-							default: reg_wr(mm_dst[6:0], b);
-						endcase
+						eng_rwe = 1'b1; eng_rwa = mm_dst[6:0]; eng_rwd = mm_wr_b;
 						dnad <= dnad + 32'd1; mm_dst <= mm_dst + 32'd1; dbc <= dbc - 24'd1;
 						est <= (dbc == 24'd1) ? E_FLUSH : E_MM_RD; fl_next <= 1'b1;
 					end
 					else begin set_ds[5] = 1'b1; est <= E_FLUSH; fl_next <= 1'b0; end
 				end
 				else if (wb_valid && wb_addr != mm_dst[31:3]) begin
-					if (d_idle) begin
-						d_go <= 1'b1; dm_we <= 1'b1; d_addr <= {wb_addr, 3'd0}; dm_be <= wb_be; dm_wdata <= wb_data;
-						wb_valid <= 1'b0;
-					end
+					if (d_idle) do_wb_flush = 1'b1;
 				end else if (d_idle) begin
-					if (!wb_valid) begin wb_valid <= 1'b1; wb_addr <= mm_dst[31:3]; wb_be <= 8'h80 >> mm_dst[2:0]; end
-					else wb_be[7 - mm_dst[2:0]] <= 1'b1;
-					wb_data[63 - 8 * mm_dst[2:0] -: 8] <= b;
+					do_wb_ins = 1'b1;
 					if (rc_addr == mm_dst[31:3]) rc_valid <= 1'b0;     // the read cache is stale
 					dnad <= dnad + 32'd1; mm_dst <= mm_dst + 32'd1; dbc <= dbc - 24'd1;
 					est <= (dbc == 24'd1) ? E_FLUSH : E_MM_RD; fl_next <= 1'b1;
@@ -711,10 +688,8 @@ always_ff @(posedge clk) begin
 			// write the buffer back; then the next instruction (fl_next) or the halt
 			// (its interrupt already raised)
 			E_FLUSH: begin
-				if (wb_valid && d_idle) begin
-					d_go <= 1'b1; dm_we <= 1'b1; d_addr <= {wb_addr, 3'd0}; dm_be <= wb_be; dm_wdata <= wb_data;
-					wb_valid <= 1'b0;
-				end else if (!wb_valid && d_idle) begin
+				if (wb_valid && d_idle) do_wb_flush = 1'b1;
+				else if (!wb_valid && d_idle) begin
 					rc_valid <= 1'b0;
 					est <= fl_next ? E_FETCH : E_IDLE;
 				end
@@ -722,6 +697,27 @@ always_ff @(posedge clk) begin
 			end
 			default: est <= E_IDLE;
 		endcase
+
+		if (eng_rwe) begin
+			case (eng_rwa)
+				7'h01: begin scntl1 <= eng_rwd; sb_rst <= eng_rwd[3]; if (eng_rwd[3] && !scntl1[3]) set_s0[1] = 1'b1; end
+				7'h14: begin sigp <= eng_rwd[5]; sem <= eng_rwd[4]; end
+				7'h1B: ctest3_w <= eng_rwd & 8'hFB;
+				7'h2C: dsp[7:0] <= eng_rwd; 7'h2D: dsp[15:8] <= eng_rwd; 7'h2E: dsp[23:16] <= eng_rwd; 7'h2F: dsp[31:24] <= eng_rwd;
+				7'h3B: dcntl <= eng_rwd & 8'hFB;
+				7'h4F: stest3_w <= eng_rwd & 8'hFD;
+				default: reg_wr(eng_rwa, eng_rwd);
+			endcase
+		end
+		if (do_wb_flush) begin
+			d_go <= 1'b1; dm_we <= 1'b1; d_addr <= {wb_addr, 3'd0}; dm_be <= wb_be; dm_wdata <= wb_data;
+			wb_valid <= 1'b0;
+		end
+		if (do_wb_ins) begin
+			if (!wb_valid) begin wb_valid <= 1'b1; wb_addr <= wb_ins_a[31:3]; wb_be <= 8'h80 >> wb_ins_a[2:0]; end
+			else wb_be[7 - wb_ins_a[2:0]] <= 1'b1;
+			wb_data[63 - 8 * wb_ins_a[2:0] -: 8] <= wb_ins_b;
+		end
 
 		// ---------------------------------------- the interrupt status, stacked
 		if (set_s0 != 8'd0 || set_s1 != 3'd0 || set_ds != 8'd0) begin

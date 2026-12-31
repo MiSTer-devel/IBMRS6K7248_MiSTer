@@ -1,0 +1,12 @@
+# PowerPC 604 / 604e 8-Stage 120 MHz Core sources.
+# Requires DSPPC604.qip (DSPPC604_pkg, decode, seq, mul, fpscr, perf) loaded first.
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) ppc604_pkg.sv]
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) ppc604_if_vipt.sv]
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) ppc604_id_rf.sv]
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) ppc604_alu_rot.sv]
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) ppc604_div_r4.sv]
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) ppc604_fpu_wrap.sv]
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) ppc604_mmu.sv]
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) ppc604_dcache_vipt.sv]
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) ppc604_spr_pmu_wb.sv]
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) ppc604_core.sv]

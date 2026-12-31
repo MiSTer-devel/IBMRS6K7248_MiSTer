@@ -61,7 +61,7 @@
 module IBMRS6K7248_s3video
 #(
 	parameter int unsigned CLKV_HZ  = 100_000_000,
-	parameter logic [28:0] DDR_BASE = 29'h0600_0000     // byte 3000_0000, in 64-bit words
+	parameter logic [28:0] DDR_BASE = 29'h0480_0000     // byte 2400_0000, in 64-bit words
 )
 (
 	input  logic         clk,             // the video clock: the memory clock
@@ -425,6 +425,7 @@ wire         c_x   = c_xor[c_bit];
 wire         c_col = c_in && (cur_x11 ? c_a : !c_a);
 wire         c_fg  = c_x;
 wire         c_inv = c_in && !cur_x11 && c_a && c_x;
+wire  [7:0]  t_pal8;
 assign pal_addr = t_on ? t_pal8 & pix_mask : c_col ? (c_fg ? cur_fg[7:0] : cur_bg[7:0]) : pix8 & pix_mask;
 
 // the text mode, from stage 1: the character and attribute out of the word, the font's line asked for (A); the
@@ -444,7 +445,7 @@ wire         ta_bl  = t_ar10[3] & ta_at[7];                        // a blinking
 wire         ta_fg  = (ta_dl | ta_cur) & ~(ta_bl & frames[5]);
 wire  [3:0]  ta_idx = ta_fg ? ta_at[3:0] : {ta_at[7] & ~t_ar10[3], ta_at[6:4]};
 wire  [5:0]  tb_v   = t_pal[6 * tb_idx +: 6];
-wire  [7:0]  t_pal8 = {t_ar14[3:2], t_ar10[7] ? t_ar14[1:0] : tb_v[5:4], tb_v[3:0]};
+assign       t_pal8 = {t_ar14[3:2], t_ar10[7] ? t_ar14[1:0] : tb_v[5:4], tb_v[3:0]};
 always_ff @(posedge clk) begin
 	p1_tdot <= tdot;
 	p1_tcol <= tcol;
