@@ -149,7 +149,7 @@ localparam CONF_STR = {
 	"P4h1O[15:13],SoundFont,0,1,2,3,4,5,6,7;",
 
 	"P5SC3,NVR,NVRAM image;",
-	// Planar ID (port 0852): 0=7248-100 (0xF5), 1=Power Series 850 (0xF1), 2=7248-120 (0xF4), 3=7248-133 (0xF6)
+	// Planar ID (port 0852): 0=7248-100 (0xF5), 1=Power Series 850 (0xF1), 2=7248-120 (0xF4), 3=7248-133 (0xF7)
 	"P5O[17:16],Model,7248-100,Power Series 850,7248-120,7248-133;",
 	// Live AN-661 pll_cfg C1 speed selection
 `ifdef IBMRS6K7248_DSPPC604
@@ -449,7 +449,7 @@ always @(posedge clk_mem) if (cpu_reset_m) begin
 		2'd0:    planar <= 8'hF5; // 7248-100
 		2'd1:    planar <= 8'hF1; // Power Series 850
 		2'd2:    planar <= 8'hF4; // 7248-120
-		default: planar <= 8'hF6; // 7248-133
+		default: planar <= 8'hF7; // 7248-133 (with audio)
 	endcase
 end
 
